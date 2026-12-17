@@ -250,6 +250,7 @@ docs/                        design outline 与 Web API 契约
 - **应用规则不生效**：确认使用 `splitun-launch` 启动，且 `/sys/fs/cgroup` 为 cgroup v2、`/sys/fs/cgroup/splitun` 可写；可用 `cat /proc/<pid>/cgroup` 检查进程所属 cgroup。
 - **一直显示“断开中”**：说明网络/DNS 清理仍在后台重试；在“设置”查看清理错误与 `cleanup_pending`，确认 daemon 有 nft/路由/解析器权限。daemon 会持续重试直到收敛。
 - **Web 无法连接 daemon**：确认 `splitun.socket` 已启用、当前用户属于 `splitun` 组，或手动模式下 daemon 以 `--stay-alive` 运行。
+- **断开后 Web 提示 `Connection refused` / `splitun.socket` 显示 `service-start-limit-hit`**：daemon 按请求按需启停，旧版 `splitun.service` 未关闭 systemd 的启动频率限制，页面刷新产生的多次快速启停会触发 `StartLimitBurst=5/10s` 并让 socket 进入 failed。更新到带 `StartLimitIntervalSec=0` 的单元后执行 `sudo systemctl daemon-reload && sudo systemctl reset-failed splitun.service splitun.socket && sudo systemctl start splitun.socket`。
 - **`splitun-launch` 报 `failed to connect to control socket ...: Permission denied`**：当前用户不属于 `splitun` 组（socket 为 `0660 root:splitun`）；执行 `sudo usermod -aG splitun "$USER"` 后重新登录。
 - **忘记 SplitTun 密码**：Web 设置页有说明；只能删除 `/var/lib/splitun/vault.json`，加密保存的服务器地址、用户名、已保存 VPN 密码与服务器列表会一并丢失，profile 名称、记住密码开关与规则保留。
 - **需要查看 daemon 的完整日志**：Web 日志页、`journalctl -u splitun.service`，或 `/var/lib/splitun/daemon.jsonl`。
