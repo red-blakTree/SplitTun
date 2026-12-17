@@ -80,8 +80,10 @@ pub struct Rule {
     pub enabled: bool,
 }
 
-/// A stored VPN profile. Passwords are never part of a profile: they live in
-/// the encrypted vault and are referenced by the profile id.
+/// A VPN profile as seen by an unlocked client. The daemon persists
+/// `server_url` and `username` only inside the encrypted vault, next to the
+/// remembered password; the profile metadata (id, name, remember_password)
+/// stays in the config file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -90,6 +92,14 @@ pub struct Profile {
     pub server_url: String,
     pub username: String,
     pub remember_password: bool,
+}
+
+/// One VPN server advertised by the server-provided AnyConnect XML profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerEntry {
+    pub host_name: String,
+    pub host_address: String,
 }
 
 /// One running executable reported by the daemon for the app selection page.
@@ -212,20 +222,23 @@ pub enum Request {
     },
     GetProfiles {
         protocol_version: u32,
+        vault_key: SecretString,
     },
     /// Replace the whole profile list. Rules and profiles are persisted by the
     /// daemon, which is the single source of truth.
     SetProfiles {
         protocol_version: u32,
         profiles: Vec<Profile>,
+        vault_key: SecretString,
     },
     /// Connect using a stored profile. When `password` is absent the daemon
-    /// decrypts the saved vault password with `vault_key`.
+    /// decrypts the saved vault password with `vault_key`. The profile's
+    /// server URL and username are always decrypted with `vault_key`.
     ConnectProfile {
         protocol_version: u32,
         profile_id: String,
         password: Option<SecretString>,
-        vault_key: Option<SecretString>,
+        vault_key: SecretString,
     },
     GetConnection {
         protocol_version: u32,
@@ -253,6 +266,13 @@ pub enum Request {
     DeleteSavedPassword {
         protocol_version: u32,
         profile_id: String,
+        vault_key: SecretString,
+    },
+    /// Return the stored server list, first applying any server list
+    /// discovered during a successful connection. Decrypting the list
+    /// requires the vault key.
+    GetServerList {
+        protocol_version: u32,
         vault_key: SecretString,
     },
     GetDnsStatus {
@@ -296,7 +316,9 @@ impl Request {
             | Self::JoinApp {
                 protocol_version, ..
             }
-            | Self::GetProfiles { protocol_version }
+            | Self::GetProfiles {
+                protocol_version, ..
+            }
             | Self::SetProfiles {
                 protocol_version, ..
             }
@@ -315,6 +337,9 @@ impl Request {
                 protocol_version, ..
             }
             | Self::DeleteSavedPassword {
+                protocol_version, ..
+            }
+            | Self::GetServerList {
                 protocol_version, ..
             }
             | Self::GetDnsStatus { protocol_version }
@@ -358,6 +383,10 @@ pub enum Response {
     Profiles {
         protocol_version: u32,
         profiles: Vec<Profile>,
+    },
+    ServerList {
+        protocol_version: u32,
+        servers: Vec<ServerEntry>,
     },
     Connection {
         protocol_version: u32,
@@ -434,6 +463,13 @@ impl Response {
         }
     }
 
+    pub fn server_list(servers: Vec<ServerEntry>) -> Self {
+        Self::ServerList {
+            protocol_version: PROTOCOL_VERSION,
+            servers,
+        }
+    }
+
     pub fn connection(info: ConnectionInfo) -> Self {
         Self::Connection {
             protocol_version: PROTOCOL_VERSION,
@@ -506,6 +542,9 @@ impl Response {
                 protocol_version, ..
             }
             | Self::Profiles {
+                protocol_version, ..
+            }
+            | Self::ServerList {
                 protocol_version, ..
             }
             | Self::Connection {
@@ -700,20 +739,21 @@ mod tests {
 
     #[test]
     fn management_requests_round_trip() {
-        let json = r#"{"type":"set_profiles","protocol_version":1,"profiles":[{"id":"p1","name":"work","server_url":"https://vpn.example.com","username":"alice","remember_password":true}]}"#;
+        let json = r#"{"type":"set_profiles","protocol_version":1,"profiles":[{"id":"p1","name":"work","server_url":"https://vpn.example.com","username":"alice","remember_password":true}],"vault_key":"test-key"}"#;
         let request = parse_request(json).unwrap();
         assert_eq!(serde_json::to_string(&request).unwrap(), json);
 
-        let json = r#"{"type":"connect_profile","protocol_version":1,"profile_id":"p1","password":null,"vault_key":null}"#;
+        let json = r#"{"type":"connect_profile","protocol_version":1,"profile_id":"p1","password":null,"vault_key":"test-key"}"#;
         let request = parse_request(json).unwrap();
         assert!(matches!(
             request,
-            Request::ConnectProfile {
-                password: None,
-                vault_key: None,
-                ..
-            }
+            Request::ConnectProfile { password: None, .. }
         ));
+        assert_eq!(serde_json::to_string(&request).unwrap(), json);
+
+        let json = r#"{"type":"get_server_list","protocol_version":1,"vault_key":"test-key"}"#;
+        let request = parse_request(json).unwrap();
+        assert!(matches!(request, Request::GetServerList { .. }));
         assert_eq!(serde_json::to_string(&request).unwrap(), json);
 
         let json = r#"{"type":"subscribe_logs","protocol_version":1}"#;
@@ -762,6 +802,10 @@ mod tests {
                 server_url: "https://vpn.example.com".into(),
                 username: "alice".into(),
                 remember_password: true,
+            }]),
+            Response::server_list(vec![ServerEntry {
+                host_name: "Work".into(),
+                host_address: "vpn.example.com".into(),
             }]),
             Response::connection(connection),
             Response::vault_info(VaultInfo {

@@ -1,7 +1,7 @@
 //! Axum REST/WebSocket server, static asset embedding and auth wiring.
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
@@ -11,7 +11,7 @@ use axum::extract::{FromRequestParts, Path, Query, Request, State, WebSocketUpgr
 use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::http::{StatusCode, Uri};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -21,21 +21,22 @@ use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use splitun_protocol::{
     AppInfo, ConnectionInfo, ConnectionState, DnsStatus, PROTOCOL_VERSION, Profile,
-    Request as ControlRequest, Response as ControlResponse, Rule, SecretString, SystemInfo,
-    VaultInfo,
+    Request as ControlRequest, Response as ControlResponse, Rule, SecretString, ServerEntry,
+    SystemInfo, VaultInfo,
 };
 use zeroize::Zeroizing;
 
-use crate::auth::{self, LoginLimiter, SESSION_COOKIE, SessionStore, constant_time_eq};
+use crate::auth::{self, LoginLimiter, SESSION_COOKIE, SessionStore};
 use crate::client::{ClientError, DaemonClient, LogSubscription};
 use crate::events::{self, EventHub};
 use crate::vault::{self, UNLOCK_TTL, VaultCache};
+
+const MIN_PASSWORD_LEN: usize = 8;
 
 #[derive(Clone)]
 pub struct AppState {
     pub daemon: DaemonClient,
     pub port: u16,
-    pub startup_token: Arc<String>,
     pub vault: Arc<Mutex<VaultCache>>,
     pub sessions: Arc<Mutex<SessionStore>>,
     pub login_limiter: Arc<Mutex<LoginLimiter>>,
@@ -51,9 +52,8 @@ pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/v1/system", get(get_system))
         .route("/api/v1/vault", get(get_vault))
-        .route("/api/v1/vault/unlock", post(unlock_vault))
-        .route("/api/v1/vault/lock", post(lock_vault))
         .route("/api/v1/logout", post(logout))
+        .route("/api/v1/servers", get(get_servers))
         .route("/api/v1/profiles", get(get_profiles).post(create_profile))
         .route(
             "/api/v1/profiles/{id}",
@@ -86,6 +86,7 @@ pub fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/api/v1/login", post(login))
+        .route("/api/v1/auth/status", get(auth_status))
         .route("/", get(index_handler))
         .merge(protected)
         .fallback(static_handler)
@@ -233,15 +234,30 @@ fn trigger_pump(state: &AppState) {
     }
 }
 
-async fn fetch_profiles(state: &AppState) -> Result<Vec<Profile>, ApiError> {
+async fn fetch_profiles(state: &AppState, key: &str) -> Result<Vec<Profile>, ApiError> {
     match state
         .daemon
         .request(&ControlRequest::GetProfiles {
             protocol_version: PROTOCOL_VERSION,
+            vault_key: SecretString::new(key.to_owned()),
         })
         .await?
     {
         ControlResponse::Profiles { profiles, .. } => Ok(profiles),
+        other => Err(unexpected(other)),
+    }
+}
+
+async fn fetch_server_list(state: &AppState, key: &str) -> Result<Vec<ServerEntry>, ApiError> {
+    match state
+        .daemon
+        .request(&ControlRequest::GetServerList {
+            protocol_version: PROTOCOL_VERSION,
+            vault_key: SecretString::new(key.to_owned()),
+        })
+        .await?
+    {
+        ControlResponse::ServerList { servers, .. } => Ok(servers),
         other => Err(unexpected(other)),
     }
 }
@@ -305,17 +321,6 @@ struct RulesResponse {
 
 #[derive(Debug, Deserialize)]
 struct LoginBody {
-    token: SecretString,
-}
-
-#[derive(Debug, Deserialize)]
-struct IndexQuery {
-    #[serde(default)]
-    token: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct UnlockBody {
     password: SecretString,
     #[serde(default)]
     create: bool,
@@ -377,14 +382,79 @@ async fn login(
             ));
         }
     }
-    if !constant_time_eq(body.token.expose(), &state.startup_token) {
-        state
-            .login_limiter
+    let start_generation = vault_lock(&state).generation();
+    let info = fetch_vault_info(&state).await?;
+    let initialized = info.initialized;
+    if !initialized {
+        if !body.create {
+            return Err(ApiError::Conflict(
+                "SplitTun password is not set; initialize it first".into(),
+            ));
+        }
+        if body.password.expose().chars().count() < MIN_PASSWORD_LEN {
+            return Err(ApiError::BadRequest(format!(
+                "SplitTun password must be at least {MIN_PASSWORD_LEN} characters"
+            )));
+        }
+    }
+    let password = body.password;
+    let key = tokio::task::spawn_blocking(move || vault::derive_key(password.expose(), &info))
+        .await
+        .map_err(|error| ApiError::Upstream(format!("key derivation task failed: {error}")))?
+        .map_err(ApiError::BadRequest)?;
+    let request = if initialized {
+        ControlRequest::VerifyVaultKey {
+            protocol_version: PROTOCOL_VERSION,
+            vault_key: SecretString::new(key.as_str().to_owned()),
+        }
+    } else {
+        ControlRequest::SetVaultKey {
+            protocol_version: PROTOCOL_VERSION,
+            vault_key: SecretString::new(key.as_str().to_owned()),
+        }
+    };
+    match state.daemon.request(&request).await {
+        Ok(ControlResponse::Ok { .. }) => {}
+        Ok(other) => return Err(unexpected(other)),
+        Err(ClientError::Rejected(message)) => {
+            if message.contains("invalid master password") {
+                state
+                    .login_limiter
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .record_failure();
+                return Err(ApiError::Unauthorized("invalid SplitTun password".into()));
+            }
+            return Err(vault_key_error(message));
+        }
+        Err(other) => return Err(ApiError::from(other)),
+    }
+    let generation = {
+        let mut cache = vault_lock(&state);
+        cache
+            .unlock_if_generation(start_generation, key, Instant::now())
+            .ok_or_else(|| {
+                ApiError::Conflict(
+                    "SplitTun password was locked while logging in; retry the login".into(),
+                )
+            })?
+    };
+    // Applying a discovered server list requires the vault key, so do it while
+    // the login just unlocked it.
+    let key_copy = vault_lock(&state).key();
+    if let Some(key) = key_copy
+        && let Err(error) = fetch_server_list(&state, key.as_str()).await
+    {
+        tracing::warn!("failed to sync the discovered server list after login: {error:?}");
+    }
+    let cache = Arc::clone(&state.vault);
+    tokio::spawn(async move {
+        tokio::time::sleep(UNLOCK_TTL).await;
+        cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .record_failure();
-        return Err(ApiError::Unauthorized("invalid startup token".into()));
-    }
+            .clear_if_generation(generation);
+    });
     let session = auth::generate_token();
     state
         .sessions
@@ -392,7 +462,11 @@ async fn login(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(session.clone());
     let cookie = session_cookie_header(&session);
-    let mut response = Json(serde_json::json!({ "ok": true })).into_response();
+    let mut response = Json(serde_json::json!({
+        "ok": true,
+        "expires_in_seconds": UNLOCK_TTL.as_secs(),
+    }))
+    .into_response();
     let value = HeaderValue::from_str(&cookie)
         .map_err(|_| ApiError::Upstream("failed to build session cookie".into()))?;
     response.headers_mut().insert(header::SET_COOKIE, value);
@@ -411,6 +485,7 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&session);
     }
+    vault_lock(&state).lock();
     let mut response = Json(serde_json::json!({ "ok": true })).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
@@ -419,27 +494,15 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     Ok(response)
 }
 
-async fn index_handler(
-    State(state): State<AppState>,
-    Query(query): Query<IndexQuery>,
-) -> Result<Response, ApiError> {
-    if let Some(token) = query.token
-        && constant_time_eq(&token, &state.startup_token)
-    {
-        let session = auth::generate_token();
-        state
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(session.clone());
-        let cookie = session_cookie_header(&session);
-        let value = HeaderValue::from_str(&cookie)
-            .map_err(|_| ApiError::Upstream("failed to build session cookie".into()))?;
-        let mut response = Redirect::to("/").into_response();
-        response.headers_mut().insert(header::SET_COOKIE, value);
-        return Ok(response);
-    }
+async fn index_handler() -> Result<Response, ApiError> {
     serve_asset("index.html").ok_or_else(|| ApiError::NotFound("Web UI assets are missing".into()))
+}
+
+async fn auth_status(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let info = fetch_vault_info(&state).await?;
+    Ok(Json(serde_json::json!({
+        "initialized": info.initialized,
+    })))
 }
 
 async fn get_system(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
@@ -488,87 +551,20 @@ async fn get_vault(State(state): State<AppState>) -> Result<Json<serde_json::Val
     })))
 }
 
-async fn unlock_vault(
-    State(state): State<AppState>,
-    Json(body): Json<UnlockBody>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let start_generation = vault_lock(&state).generation();
-    let info = fetch_vault_info(&state).await?;
-    let initialized = info.initialized;
-    let password = body.password;
-    let key = tokio::task::spawn_blocking(move || vault::derive_key(password.expose(), &info))
-        .await
-        .map_err(|error| ApiError::Upstream(format!("key derivation task failed: {error}")))?
-        .map_err(ApiError::BadRequest)?;
-    if !initialized {
-        if !body.create {
-            return Err(ApiError::Conflict(
-                "vault master password is not set; initialize it first".into(),
-            ));
-        }
-        let set = ControlRequest::SetVaultKey {
-            protocol_version: PROTOCOL_VERSION,
-            vault_key: SecretString::new(key.as_str().to_owned()),
-        };
-        match state.daemon.request(&set).await {
-            Ok(ControlResponse::Ok { .. }) => {}
-            Ok(other) => return Err(unexpected(other)),
-            Err(ClientError::Rejected(message)) => {
-                return Err(vault_key_error(message));
-            }
-            Err(other) => return Err(ApiError::from(other)),
-        }
-    } else {
-        let verify = ControlRequest::VerifyVaultKey {
-            protocol_version: PROTOCOL_VERSION,
-            vault_key: SecretString::new(key.as_str().to_owned()),
-        };
-        match state.daemon.request(&verify).await {
-            Ok(ControlResponse::Ok { .. }) => {}
-            Ok(other) => return Err(unexpected(other)),
-            Err(ClientError::Rejected(message)) => {
-                return Err(vault_key_error(message));
-            }
-            Err(other) => return Err(ApiError::from(other)),
-        }
-    }
-    let generation = {
-        let mut cache = vault_lock(&state);
-        cache
-            .unlock_if_generation(start_generation, key, Instant::now())
-            .ok_or_else(|| {
-                ApiError::Conflict(
-                    "vault was locked while unlocking; retry the unlock if still needed".into(),
-                )
-            })?
-    };
-    let cache = Arc::clone(&state.vault);
-    tokio::spawn(async move {
-        tokio::time::sleep(UNLOCK_TTL).await;
-        cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear_if_generation(generation);
-    });
-    Ok(Json(serde_json::json!({
-        "locked": false,
-        "expires_in_seconds": UNLOCK_TTL.as_secs(),
-    })))
+async fn get_servers(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let key = current_vault_key(&state)?;
+    let servers = fetch_server_list(&state, key.as_str()).await?;
+    Ok(Json(serde_json::json!({ "servers": servers })))
 }
 
 fn vault_key_error(message: String) -> ApiError {
     if message.contains("invalid master password") {
-        ApiError::BadRequest("invalid master password".into())
+        ApiError::Unauthorized("invalid SplitTun password".into())
     } else if message.contains("master password is not set") {
         ApiError::Conflict(message)
     } else {
         ApiError::Upstream(format!("vault error: {message}"))
     }
-}
-
-async fn lock_vault(State(state): State<AppState>) -> Json<serde_json::Value> {
-    vault_lock(&state).lock();
-    Json(serde_json::json!({ "locked": true }))
 }
 
 fn generate_profile_id() -> String {
@@ -578,7 +574,8 @@ fn generate_profile_id() -> String {
 }
 
 async fn get_profiles(State(state): State<AppState>) -> Result<Json<ProfilesResponse>, ApiError> {
-    let profiles = fetch_profiles(&state).await?;
+    let key = current_vault_key(&state)?;
+    let profiles = fetch_profiles(&state, key.as_str()).await?;
     let saved = fetch_vault_info(&state).await?.saved_profile_ids;
     let profiles = profiles
         .into_iter()
@@ -595,7 +592,8 @@ async fn create_profile(
     Json(body): Json<ProfileBody>,
 ) -> Result<Json<ProfileView>, ApiError> {
     let _edit = state.edit_lock.lock().await;
-    let mut profiles = fetch_profiles(&state).await?;
+    let key = current_vault_key(&state)?;
+    let mut profiles = fetch_profiles(&state, key.as_str()).await?;
     let id = body.id.unwrap_or_else(generate_profile_id);
     if profiles.iter().any(|profile| profile.id == id) {
         return Err(ApiError::BadRequest(format!(
@@ -615,6 +613,7 @@ async fn create_profile(
         ControlRequest::SetProfiles {
             protocol_version: PROTOCOL_VERSION,
             profiles,
+            vault_key: SecretString::new(key.as_str().to_owned()),
         },
     )
     .await?;
@@ -630,7 +629,8 @@ async fn update_profile(
     Json(body): Json<ProfileBody>,
 ) -> Result<Json<ProfileView>, ApiError> {
     let _edit = state.edit_lock.lock().await;
-    let mut profiles = fetch_profiles(&state).await?;
+    let key = current_vault_key(&state)?;
+    let mut profiles = fetch_profiles(&state, key.as_str()).await?;
     let Some(position) = profiles.iter().position(|profile| profile.id == id) else {
         return Err(ApiError::NotFound(format!("profile {id:?} not found")));
     };
@@ -638,16 +638,7 @@ async fn update_profile(
         .await?
         .saved_profile_ids
         .contains(&id);
-    let cleanup_key = if !body.remember_password && saved {
-        Some(current_vault_key(&state).map_err(|_| {
-            ApiError::Conflict(
-                "unlock the vault before disabling remember_password for a profile with a saved password"
-                    .into(),
-            )
-        })?)
-    } else {
-        None
-    };
+    let cleanup_password = !body.remember_password && saved;
     let profile = Profile {
         id,
         name: body.name,
@@ -661,10 +652,11 @@ async fn update_profile(
         ControlRequest::SetProfiles {
             protocol_version: PROTOCOL_VERSION,
             profiles,
+            vault_key: SecretString::new(key.as_str().to_owned()),
         },
     )
     .await?;
-    if let Some(key) = cleanup_key {
+    if cleanup_password {
         expect_ok(
             &state,
             ControlRequest::DeleteSavedPassword {
@@ -690,19 +682,13 @@ async fn delete_profile(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _edit = state.edit_lock.lock().await;
-    let mut profiles = fetch_profiles(&state).await?;
+    let key = current_vault_key(&state)?;
+    let mut profiles = fetch_profiles(&state, key.as_str()).await?;
     let Some(position) = profiles.iter().position(|profile| profile.id == id) else {
         return Err(ApiError::NotFound(format!("profile {id:?} not found")));
     };
     let saved = fetch_vault_info(&state).await?.saved_profile_ids;
-    let cleanup_key = if saved.contains(&id) {
-        Some(current_vault_key(&state).map_err(|_| {
-            ApiError::Conflict("unlock the vault before deleting this profile".into())
-        })?)
-    } else {
-        None
-    };
-    if let Some(key) = cleanup_key {
+    if saved.contains(&id) {
         expect_ok(
             &state,
             ControlRequest::DeleteSavedPassword {
@@ -719,6 +705,7 @@ async fn delete_profile(
         ControlRequest::SetProfiles {
             protocol_version: PROTOCOL_VERSION,
             profiles,
+            vault_key: SecretString::new(key.as_str().to_owned()),
         },
     )
     .await?;
@@ -785,7 +772,8 @@ async fn connect(
     State(state): State<AppState>,
     Json(body): Json<ConnectBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let profiles = fetch_profiles(&state).await?;
+    let key = current_vault_key(&state)?;
+    let profiles = fetch_profiles(&state, key.as_str()).await?;
     let Some(profile) = profiles
         .into_iter()
         .find(|profile| profile.id == body.profile_id)
@@ -800,7 +788,7 @@ async fn connect(
             protocol_version: PROTOCOL_VERSION,
             profile_id: profile.id,
             password: Some(password),
-            vault_key: None,
+            vault_key: SecretString::new(key.as_str().to_owned()),
         },
         None => {
             if !profile.remember_password {
@@ -816,12 +804,11 @@ async fn connect(
                     profile.name
                 )));
             }
-            let key = current_vault_key(&state)?;
             ControlRequest::ConnectProfile {
                 protocol_version: PROTOCOL_VERSION,
                 profile_id: profile.id,
                 password: None,
-                vault_key: Some(SecretString::new(key.as_str().to_owned())),
+                vault_key: SecretString::new(key.as_str().to_owned()),
             }
         }
     };
@@ -963,10 +950,11 @@ async fn get_logs(
     request: Request,
 ) -> Response {
     if is_websocket_request(request.headers()) {
+        let session = auth::session_cookie(request.headers()).unwrap_or_default();
         let (mut parts, _body) = request.into_parts();
         return match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
             Ok(upgrade) => upgrade
-                .on_upgrade(move |socket| stream_logs(socket, state))
+                .on_upgrade(move |socket| stream_logs(socket, state, session))
                 .into_response(),
             Err(rejection) => rejection.into_response(),
         };
@@ -988,7 +976,7 @@ async fn get_logs(
     }
 }
 
-async fn stream_logs(mut socket: WebSocket, state: AppState) {
+async fn stream_logs(mut socket: WebSocket, state: AppState, session: String) {
     let mut subscription = match LogSubscription::open(&state.daemon).await {
         Ok(subscription) => subscription,
         Err(error) => {
@@ -998,10 +986,21 @@ async fn stream_logs(mut socket: WebSocket, state: AppState) {
             return;
         }
     };
+    let mut expiry_check = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
+            _ = expiry_check.tick() => {
+                if !auth::session_is_live(&state, &session) {
+                    let _ = socket.close().await;
+                    break;
+                }
+            },
             entry = subscription.next() => match entry {
                 Ok(Some(entry)) => {
+                    if !auth::session_is_live(&state, &session) {
+                        let _ = socket.close().await;
+                        break;
+                    }
                     let Ok(text) = serde_json::to_string(&entry) else {
                         continue;
                     };
@@ -1032,10 +1031,11 @@ async fn get_events(State(state): State<AppState>, request: Request) -> Response
     if !is_websocket_request(request.headers()) {
         return ApiError::BadRequest("websocket upgrade required".into()).into_response();
     }
+    let session = auth::session_cookie(request.headers()).unwrap_or_default();
     let (mut parts, _body) = request.into_parts();
     match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
         Ok(upgrade) => upgrade
-            .on_upgrade(move |socket| stream_events(socket, state))
+            .on_upgrade(move |socket| stream_events(socket, state, session))
             .into_response(),
         Err(rejection) => rejection.into_response(),
     }
@@ -1043,7 +1043,7 @@ async fn get_events(State(state): State<AppState>, request: Request) -> Response
 
 /// Forward hub snapshots to one browser. Opening this socket never contacts
 /// the daemon; with no pump running it stays open and waits for later events.
-async fn stream_events(mut socket: WebSocket, state: AppState) {
+async fn stream_events(mut socket: WebSocket, state: AppState, session: String) {
     // Subscribe before reading the cache so an event published in between is
     // at worst delivered twice, never lost.
     let mut receiver = state.events.subscribe();
@@ -1055,10 +1055,21 @@ async fn stream_events(mut socket: WebSocket, state: AppState) {
             return;
         }
     }
+    let mut expiry_check = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
+            _ = expiry_check.tick() => {
+                if !auth::session_is_live(&state, &session) {
+                    let _ = socket.close().await;
+                    break;
+                }
+            },
             event = receiver.recv() => match event {
                 Ok(event) => {
+                    if !auth::session_is_live(&state, &session) {
+                        let _ = socket.close().await;
+                        break;
+                    }
                     let Ok(text) = serde_json::to_string(&event) else {
                         continue;
                     };
@@ -1067,6 +1078,10 @@ async fn stream_events(mut socket: WebSocket, state: AppState) {
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if !auth::session_is_live(&state, &session) {
+                        let _ = socket.close().await;
+                        break;
+                    }
                     let Some(snapshot) = state.events.snapshot() else {
                         continue;
                     };
@@ -1137,11 +1152,10 @@ fn content_type(path: &str) -> &'static str {
 }
 
 #[cfg(test)]
-pub fn state_for_test(daemon: DaemonClient, port: u16, token: String) -> AppState {
+pub fn state_for_test(daemon: DaemonClient, port: u16) -> AppState {
     AppState {
         daemon,
         port,
-        startup_token: Arc::new(token),
         vault: Arc::new(Mutex::new(VaultCache::new())),
         sessions: Arc::new(Mutex::new(SessionStore::new())),
         login_limiter: Arc::new(Mutex::new(LoginLimiter::new())),
@@ -1179,8 +1193,26 @@ mod tests {
         state_for_test(
             DaemonClient::new(PathBuf::from("/nonexistent/splitun.sock")),
             port,
-            "test-token".into(),
         )
+    }
+
+    const TEST_SESSION: &str = "session-1";
+
+    fn authenticated_state(daemon: DaemonClient, port: u16) -> AppState {
+        let state = state_for_test(daemon, port);
+        state
+            .vault
+            .lock()
+            .unwrap()
+            .unlock(Zeroizing::new("test-key".into()), Instant::now());
+        state.sessions.lock().unwrap().insert(TEST_SESSION.into());
+        state
+    }
+
+    fn authorized(method: Method, uri: &str, port: u16) -> axum::http::request::Builder {
+        request(method, uri, port)
+            .header(header::COOKIE, format!("splitun_session={TEST_SESSION}"))
+            .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
     }
 
     fn request(method: Method, uri: &str, port: u16) -> axum::http::request::Builder {
@@ -1210,7 +1242,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn protected_api_requires_token_and_valid_host() {
+    async fn protected_api_requires_a_live_session_and_valid_host() {
         let port = 8787;
         let app = build_router(state(port));
         let response = app
@@ -1230,7 +1262,6 @@ mod tests {
                     .method(Method::GET)
                     .uri("/api/v1/system")
                     .header(header::HOST, "evil.example:8787")
-                    .header(header::AUTHORIZATION, "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1242,13 +1273,24 @@ mod tests {
     #[tokio::test]
     async fn login_sets_the_session_cookie() {
         let port = 8787;
-        let app = build_router(state(port));
+        let socket = temp_socket("login");
+        let daemon = spawn_daemon_script(
+            socket.clone(),
+            vec![
+                ControlResponse::vault_info(sample_vault_info(Vec::new())),
+                ControlResponse::ok(),
+                ControlResponse::server_list(Vec::new()),
+            ],
+        )
+        .await;
+        let state = state_for_test(DaemonClient::new(socket.clone()), port);
+        let app = build_router(state.clone());
         let response = app
             .clone()
             .oneshot(
                 request(Method::POST, "/api/v1/login", port)
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"token":"test-token"}"#))
+                    .body(Body::from(r#"{"password":"master"}"#))
                     .unwrap(),
             )
             .await
@@ -1262,7 +1304,6 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(cookie.contains("splitun_session="), "{cookie}");
-        assert!(!cookie.contains("=test-token"), "{cookie}");
         assert!(cookie.contains("HttpOnly"), "{cookie}");
         assert!(cookie.contains("SameSite=Strict"), "{cookie}");
         let session = cookie
@@ -1271,10 +1312,11 @@ mod tests {
             .and_then(|part| part.strip_prefix("splitun_session="))
             .unwrap()
             .to_owned();
+        assert!(!state.vault.lock().unwrap().is_locked());
         let response = app
             .clone()
             .oneshot(
-                request(Method::POST, "/api/v1/vault/lock", port)
+                request(Method::POST, "/api/v1/logout", port)
                     .header(header::COOKIE, format!("splitun_session={session}"))
                     .header(header::ORIGIN, "http://127.0.0.1:8787")
                     .body(Body::empty())
@@ -1283,30 +1325,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-
-        let response = app
-            .oneshot(
-                request(Method::POST, "/api/v1/login", port)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"token":"wrong"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(state.vault.lock().unwrap().is_locked());
+        daemon.await.unwrap();
+        let _ = std::fs::remove_file(&socket);
     }
 
     #[tokio::test]
     async fn cookie_mutations_require_an_allowed_origin() {
         let port = 8787;
-        let state = state(port);
-        state.sessions.lock().unwrap().insert("session-1".into());
+        let state = authenticated_state(
+            DaemonClient::new(PathBuf::from("/nonexistent/splitun.sock")),
+            port,
+        );
         let app = build_router(state);
         let response = app
             .clone()
             .oneshot(
-                request(Method::POST, "/api/v1/vault/lock", port)
-                    .header(header::COOKIE, "splitun_session=session-1")
+                request(Method::POST, "/api/v1/logout", port)
+                    .header(header::COOKIE, format!("splitun_session={TEST_SESSION}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1316,8 +1352,8 @@ mod tests {
 
         let response = app
             .oneshot(
-                request(Method::POST, "/api/v1/vault/lock", port)
-                    .header(header::COOKIE, "splitun_session=session-1")
+                request(Method::POST, "/api/v1/logout", port)
+                    .header(header::COOKIE, format!("splitun_session={TEST_SESSION}"))
                     .header(header::ORIGIN, "http://127.0.0.1:8787")
                     .body(Body::empty())
                     .unwrap(),
@@ -1341,12 +1377,11 @@ mod tests {
             }),
         )
         .await;
-        let state = state_for_test(DaemonClient::new(socket.clone()), port, "test-token".into());
+        let state = authenticated_state(DaemonClient::new(socket.clone()), port);
         let app = build_router(state);
         let response = app
             .oneshot(
-                request(Method::GET, "/api/v1/system", port)
-                    .header(header::AUTHORIZATION, "Bearer test-token")
+                authorized(Method::GET, "/api/v1/system", port)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1357,13 +1392,9 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["state"], "idle");
         assert_eq!(json["kill_switch"], true);
-        assert_eq!(json["vault_locked"], true);
+        assert_eq!(json["vault_locked"], false);
         daemon.await.unwrap();
         let _ = std::fs::remove_file(&socket);
-    }
-
-    fn authorized(method: Method, uri: &str, port: u16) -> axum::http::request::Builder {
-        request(method, uri, port).header(header::AUTHORIZATION, "Bearer test-token")
     }
 
     async fn json_response(response: Response) -> (StatusCode, serde_json::Value) {
@@ -1441,11 +1472,7 @@ mod tests {
             vec![ControlResponse::profiles(vec![sample_profile(false)])],
         )
         .await;
-        let app = build_router(state_for_test(
-            DaemonClient::new(socket.clone()),
-            port,
-            "test-token".into(),
-        ));
+        let app = build_router(authenticated_state(DaemonClient::new(socket.clone()), port));
         let response = app
             .oneshot(
                 authorized(Method::POST, "/api/v1/connection", port)
@@ -1476,11 +1503,7 @@ mod tests {
             ],
         )
         .await;
-        let app = build_router(state_for_test(
-            DaemonClient::new(socket.clone()),
-            port,
-            "test-token".into(),
-        ));
+        let app = build_router(authenticated_state(DaemonClient::new(socket.clone()), port));
         let response = app
             .oneshot(
                 authorized(Method::POST, "/api/v1/connection", port)
@@ -1500,36 +1523,6 @@ mod tests {
         );
         daemon.await.unwrap();
         let _ = std::fs::remove_file(&socket);
-
-        // A saved password still requires an unlocked vault.
-        let socket = temp_socket("connect-locked");
-        let daemon = spawn_daemon_script(
-            socket.clone(),
-            vec![
-                ControlResponse::profiles(vec![sample_profile(true)]),
-                ControlResponse::vault_info(sample_vault_info(vec!["p1".into()])),
-            ],
-        )
-        .await;
-        let app = build_router(state_for_test(
-            DaemonClient::new(socket.clone()),
-            port,
-            "test-token".into(),
-        ));
-        let response = app
-            .oneshot(
-                authorized(Method::POST, "/api/v1/connection", port)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"profile_id":"p1"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let (status, json) = json_response(response).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert!(json["error"].as_str().unwrap().contains("vault is locked"));
-        daemon.await.unwrap();
-        let _ = std::fs::remove_file(&socket);
     }
 
     #[tokio::test]
@@ -1545,12 +1538,7 @@ mod tests {
             ],
         )
         .await;
-        let state = state_for_test(DaemonClient::new(socket.clone()), port, "test-token".into());
-        state
-            .vault
-            .lock()
-            .unwrap()
-            .unlock(Zeroizing::new("key".into()), Instant::now());
+        let state = authenticated_state(DaemonClient::new(socket.clone()), port);
         let app = build_router(state);
         let response = app
             .oneshot(
@@ -1569,111 +1557,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unlock_caches_the_key_when_nobody_locks_concurrently() {
+    async fn login_rejects_a_wrong_splitun_password() {
         let port = 8787;
-        let socket = temp_socket("unlock-ok");
+        let socket = temp_socket("login-wrong");
         let daemon = spawn_daemon_script(
             socket.clone(),
             vec![
                 ControlResponse::vault_info(sample_vault_info(Vec::new())),
-                ControlResponse::ok(),
+                ControlResponse::error("invalid master password or corrupted vault"),
             ],
         )
         .await;
-        let state = state_for_test(DaemonClient::new(socket.clone()), port, "test-token".into());
+        let state = state_for_test(DaemonClient::new(socket.clone()), port);
         let app = build_router(state.clone());
         let response = app
             .oneshot(
-                authorized(Method::POST, "/api/v1/vault/unlock", port)
+                request(Method::POST, "/api/v1/login", port)
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"password":"master"}"#))
+                    .body(Body::from(r#"{"password":"wrong-password"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, json) = json_response(response).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(json["error"], "invalid SplitTun password");
+        assert!(state.vault.lock().unwrap().is_locked());
+        daemon.await.unwrap();
+        let _ = std::fs::remove_file(&socket);
+    }
+
+    #[tokio::test]
+    async fn locked_vault_invalidates_existing_sessions() {
+        let port = 8787;
+        let state = authenticated_state(
+            DaemonClient::new(PathBuf::from("/nonexistent/splitun.sock")),
+            port,
+        );
+        state.vault.lock().unwrap().lock();
+        let app = build_router(state);
+        let response = app
+            .oneshot(
+                authorized(Method::GET, "/api/v1/system", port)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn auth_status_reports_initialization_without_a_session() {
+        let port = 8787;
+        let socket = temp_socket("auth-status");
+        let daemon = spawn_mock_daemon(
+            socket.clone(),
+            ControlResponse::vault_info(sample_vault_info(Vec::new())),
+        )
+        .await;
+        let app = build_router(state_for_test(DaemonClient::new(socket.clone()), port));
+        let response = app
+            .oneshot(
+                request(Method::GET, "/api/v1/auth/status", port)
+                    .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         let (status, json) = json_response(response).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(json["locked"], false);
-        assert!(!state.vault.lock().unwrap().is_locked());
-        daemon.await.unwrap();
-        let _ = std::fs::remove_file(&socket);
-    }
-
-    #[tokio::test]
-    async fn explicit_lock_wins_over_an_in_flight_unlock_request() {
-        let port = 8787;
-        let socket = temp_socket("unlock-race");
-        let _ = std::fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket).unwrap();
-        let (verify_started_tx, verify_started_rx) = tokio::sync::oneshot::channel();
-        let (release_verify_tx, release_verify_rx) = tokio::sync::oneshot::channel();
-        let daemon = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            let request: ControlRequest = serde_json::from_str(&line).unwrap();
-            assert!(matches!(request, ControlRequest::GetVaultInfo { .. }));
-            let mut stream = reader.into_inner();
-            let mut bytes =
-                serde_json::to_vec(&ControlResponse::vault_info(sample_vault_info(Vec::new())))
-                    .unwrap();
-            bytes.push(b'\n');
-            stream.write_all(&bytes).await.unwrap();
-            stream.flush().await.unwrap();
-
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(stream);
-            line.clear();
-            reader.read_line(&mut line).await.unwrap();
-            let request: ControlRequest = serde_json::from_str(&line).unwrap();
-            assert!(matches!(request, ControlRequest::VerifyVaultKey { .. }));
-            let _ = verify_started_tx.send(());
-            let _ = release_verify_rx.await;
-            let mut stream = reader.into_inner();
-            let mut bytes = serde_json::to_vec(&ControlResponse::ok()).unwrap();
-            bytes.push(b'\n');
-            stream.write_all(&bytes).await.unwrap();
-            stream.flush().await.unwrap();
-        });
-
-        let state = state_for_test(DaemonClient::new(socket.clone()), port, "test-token".into());
-        let app = build_router(state.clone());
-        let unlock_app = app.clone();
-        let unlock = tokio::spawn(async move {
-            unlock_app
-                .oneshot(
-                    authorized(Method::POST, "/api/v1/vault/unlock", port)
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(r#"{"password":"master"}"#))
-                        .unwrap(),
-                )
-                .await
-                .unwrap()
-        });
-
-        verify_started_rx.await.unwrap();
-        let lock = app
-            .oneshot(
-                authorized(Method::POST, "/api/v1/vault/lock", port)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(lock.status(), StatusCode::OK);
-        release_verify_tx.send(()).unwrap();
-
-        let response = unlock.await.unwrap();
-        let (status, json) = json_response(response).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert!(
-            json["error"]
-                .as_str()
-                .unwrap()
-                .contains("locked while unlocking")
-        );
-        assert!(state.vault.lock().unwrap().is_locked());
+        assert_eq!(json["initialized"], true);
         daemon.await.unwrap();
         let _ = std::fs::remove_file(&socket);
     }
@@ -1740,14 +1694,23 @@ mod tests {
     #[tokio::test]
     async fn failed_logins_are_rate_limited() {
         let port = 8787;
-        let app = build_router(state(port));
+        let socket = temp_socket("login-rate-limit");
+        let mut responses = Vec::new();
+        for _ in 0..crate::auth::MAX_LOGIN_FAILURES {
+            responses.push(ControlResponse::vault_info(sample_vault_info(Vec::new())));
+            responses.push(ControlResponse::error(
+                "invalid master password or corrupted vault",
+            ));
+        }
+        let daemon = spawn_daemon_script(socket.clone(), responses).await;
+        let app = build_router(state_for_test(DaemonClient::new(socket.clone()), port));
         for _ in 0..crate::auth::MAX_LOGIN_FAILURES {
             let response = app
                 .clone()
                 .oneshot(
                     request(Method::POST, "/api/v1/login", port)
                         .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(r#"{"token":"wrong"}"#))
+                        .body(Body::from(r#"{"password":"wrong-password"}"#))
                         .unwrap(),
                 )
                 .await
@@ -1758,18 +1721,23 @@ mod tests {
             .oneshot(
                 request(Method::POST, "/api/v1/login", port)
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"token":"test-token"}"#))
+                    .body(Body::from(r#"{"password":"wrong-password"}"#))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        daemon.await.unwrap();
+        let _ = std::fs::remove_file(&socket);
     }
 
     #[tokio::test]
     async fn events_endpoint_requires_authentication_and_a_websocket_upgrade() {
         let port = 8787;
-        let app = build_router(state(port));
+        let app = build_router(authenticated_state(
+            DaemonClient::new(PathBuf::from("/nonexistent/splitun.sock")),
+            port,
+        ));
         let response = app
             .clone()
             .oneshot(
@@ -1797,7 +1765,7 @@ mod tests {
     async fn open_events_websocket(port: u16) -> TcpStream {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let request = format!(
-            "GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: Bearer test-token\r\n\r\n"
+            "GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nCookie: splitun_session={TEST_SESSION}\r\nOrigin: http://127.0.0.1:{port}\r\n\r\n"
         );
         stream.write_all(request.as_bytes()).await.unwrap();
         stream.flush().await.unwrap();
@@ -1842,11 +1810,7 @@ mod tests {
         let daemon_listener = UnixListener::bind(&port_socket).unwrap();
         let tcp = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = tcp.local_addr().unwrap().port();
-        let state = state_for_test(
-            DaemonClient::new(port_socket.clone()),
-            port,
-            "test-token".into(),
-        );
+        let state = authenticated_state(DaemonClient::new(port_socket.clone()), port);
         let hub = state.events.clone();
         let app = build_router(state);
         let server = tokio::spawn(async move {
@@ -1937,7 +1901,7 @@ mod tests {
             stream.flush().await.unwrap();
         });
 
-        let state = state_for_test(DaemonClient::new(socket.clone()), port, "test-token".into());
+        let state = authenticated_state(DaemonClient::new(socket.clone()), port);
         let hub = state.events.clone();
         let app = build_router(state);
         let response = app

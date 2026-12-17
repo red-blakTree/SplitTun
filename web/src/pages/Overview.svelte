@@ -260,9 +260,9 @@
           <li>
             <span class="step-index" aria-hidden="true">1</span>
             <div class="step-copy">
-              <strong>设置 Vault 主密码</strong>
+              <strong>使用 SplitTun 密码登录</strong>
               <span class="muted small">
-                用于加密保存勾选“记住密码”的 VPN 密码；解锁密钥只在 splitun-web 内存中保留 300 秒。
+                SplitTun 密码用于登录并加密保存服务器地址、用户名、VPN 密码与服务器列表；密钥只在 splitun-web 内存中保留 300 秒。
               </span>
             </div>
             <a class="btn btn-sm" href="#/settings">前往设置</a>

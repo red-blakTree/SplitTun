@@ -47,7 +47,7 @@
   <header class="page-header">
     <div class="page-header-main">
       <h1 class="page-title">设置</h1>
-      <p class="page-subtitle">查看 system 信息，管理 Vault 主密码，并了解记住密码的行为。</p>
+      <p class="page-subtitle">查看 system 信息，了解 SplitTun 密码、自动锁定与加密保存的行为。</p>
     </div>
     <div class="page-actions">
       <button class="btn" type="button" onclick={() => void load()} disabled={loading}>
@@ -128,7 +128,7 @@
           </dd>
         </div>
         <div class="info-item">
-          <dt>Vault 状态</dt>
+          <dt>SplitTun 密码状态</dt>
           <dd>
             {#if !vault.loaded}
               <span class="muted">读取中…</span>
@@ -167,24 +167,28 @@
   <section class="card" aria-labelledby="vault-help-title">
     <div class="card-header">
       <div>
-        <h2 class="card-title" id="vault-help-title">主密码与记住密码</h2>
+        <h2 class="card-title" id="vault-help-title">SplitTun 密码与加密数据</h2>
         <p class="card-subtitle">密码只提交给本机 splitun-web / daemon，不会写入浏览器存储。</p>
       </div>
     </div>
     <ul class="notes">
       <li>
-        <strong>主密码（Vault）</strong>用于在 daemon 端派生加密密钥（Argon2id），
-        加密保存勾选了“记住密码”的 VPN 密码。主密码本身不落盘，也不写入日志。
+        <strong>SplitTun 密码</strong>用于登录本机管理界面，并在 daemon 端派生加密密钥（Argon2id）
+        加密保存 profile 的服务器地址、用户名、勾选了“记住密码”的 VPN 密码，以及从 VPN 服务器自动获取的服务器列表。
+        密码本身不落盘，也不写入日志。
       </li>
       <li>
-        <strong>解锁与自动锁定</strong>：解锁成功后，splitun-web 只在内存中缓存派生密钥，
-        自解锁成功起<strong>绝对 300 秒</strong>后清零；点击“立即锁定”会立刻清零。
-        页面上的倒计时由解锁时刻计算，不会因操作而延长；到达 0 后界面回到锁定状态。
+        <strong>每次进入与自动锁定</strong>：每次进入 SplitTun 都需要输入 SplitTun 密码。登录成功后，
+        splitun-web 只在内存中缓存派生密钥，自登录起<strong>绝对 300 秒</strong>后清零；
+        到期后整个 Web 会话失效并回到登录页。页面上的倒计时不会因操作而延长。
       </li>
       <li>
-        <strong>记住密码</strong>：profile 打开“记住密码”且 Vault 已解锁时，保存 profile 后会把密码
-        提交给 daemon 加密保存。连接时若不输入密码，daemon 只在 Vault 已解锁且存在已保存密码时解密使用；
-        否则需要本次输入密码。删除带有已保存密码的 profile 也需要先解锁 Vault。
+        <strong>记住密码</strong>：profile 打开“记住密码”时，保存 profile 后会把密码提交给 daemon 加密保存。
+        连接时若不输入密码，daemon 会使用已保存的密码；否则需要本次输入密码。
+      </li>
+      <li>
+        <strong>自动获取服务器列表</strong>：每次连接成功后，SplitTun 会解析 VPN 服务器下发的
+        AnyConnect XML 配置中的 ServerList，并加密保存到 daemon；解锁后在“VPN 配置”页显示。
       </li>
       <li>
         <strong>仅本次使用的密码</strong>：新建/编辑或连接时输入的密码只随本次请求发送，

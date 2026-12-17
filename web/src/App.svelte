@@ -8,6 +8,8 @@
   import VpnProfiles from './pages/VpnProfiles.svelte';
   import {
     ApiError,
+    getAuthStatus,
+    getServers,
     login,
     logout,
     setUnauthorizedHandler,
@@ -49,7 +51,9 @@
   let phase = $state<Phase>('checking');
   let page = $state<PageId>(pageFromHash());
   let bootError = $state<string | null>(null);
-  let token = $state('');
+  let password = $state('');
+  let confirmPassword = $state('');
+  let vaultInitialized = $state(true);
   let loginBusy = $state(false);
   let loginError = $state<string | null>(null);
   let loginNotice = $state<string | null>(null);
@@ -64,6 +68,21 @@
     return () => connectionStore.stopEvents();
   });
 
+  // 连接成功后自动同步服务器下发的 ServerList；登录时后端也会同步一次。
+  $effect(() => {
+    if (phase !== 'ready' || connectionStore.state !== 'connected') {
+      return;
+    }
+    void getServers().catch(() => {});
+  });
+
+  // 倒计时到期后后端密钥已过期；主动回到登录页，无需等待下一次 API 拒绝。
+  $effect(() => {
+    if (phase === 'ready' && vault.locked) {
+      handleUnauthorized();
+    }
+  });
+
   function syncPageFromLocation() {
     page = pageFromHash();
   }
@@ -75,10 +94,12 @@
 
   function handleUnauthorized() {
     if (phase === 'ready') {
-      loginNotice = '会话已失效，请重新输入启动 token。';
+      loginNotice = 'SplitTun 已自动锁定，请重新输入密码。';
     }
     clearSessionState();
-    token = '';
+    vault.setLocked();
+    password = '';
+    confirmPassword = '';
     loginError = null;
     loginBusy = false;
     logoutBusy = false;
@@ -89,6 +110,13 @@
     phase = 'checking';
     bootError = null;
     loginError = null;
+    try {
+      vaultInitialized = (await getAuthStatus()).initialized;
+    } catch (error) {
+      bootError = friendlyErrorMessage(error);
+      phase = 'error';
+      return;
+    }
     try {
       await connectionStore.refresh();
       const system = connectionStore.system;
@@ -108,8 +136,16 @@
 
   async function submitLogin(event: SubmitEvent) {
     event.preventDefault();
-    const trimmed = token.trim();
-    if (loginBusy || !trimmed) {
+    if (loginBusy || password.length === 0) {
+      return;
+    }
+    const creating = !vaultInitialized;
+    if (creating && password.length < 8) {
+      loginError = 'SplitTun 密码至少需要 8 个字符。';
+      return;
+    }
+    if (creating && password !== confirmPassword) {
+      loginError = '两次输入的密码不一致。';
       return;
     }
     loginBusy = true;
@@ -117,9 +153,11 @@
     loginNotice = null;
     let loggedIn = false;
     try {
-      await login(trimmed);
+      await login(password, creating);
       loggedIn = true;
-      token = '';
+      vaultInitialized = true;
+      password = '';
+      confirmPassword = '';
       // 登录成功后重试启动时的 GET /api/v1/system 与 /connection。
       await connectionStore.refresh();
       const system = connectionStore.system;
@@ -130,9 +168,16 @@
     } catch (error) {
       if (!loggedIn) {
         loginError = friendlyErrorMessage(error);
+        if (error instanceof ApiError) {
+          void getAuthStatus()
+            .then((status) => {
+              vaultInitialized = status.initialized;
+            })
+            .catch(() => {});
+        }
       } else if (error instanceof ApiError && error.status === 401) {
         phase = 'login';
-        loginError = '登录未生效，请重新输入 token。';
+        loginNotice = 'SplitTun 已自动锁定，请重新输入密码。';
       } else {
         bootError = friendlyErrorMessage(error);
         phase = 'error';
@@ -159,7 +204,9 @@
     } finally {
       logoutBusy = false;
       clearSessionState();
-      token = '';
+      vault.setLocked();
+      password = '';
+      confirmPassword = '';
       loginError = null;
       if (notice !== null) {
         loginNotice = notice;
@@ -219,11 +266,11 @@
           <span class="brand-sub">本机管理界面</span>
         </div>
       </div>
-      <h1 class="auth-title">输入启动 token</h1>
+      <h1 class="auth-title">{vaultInitialized ? '输入 SplitTun 密码' : '设置 SplitTun 密码'}</h1>
       <p class="auth-desc">
-        启动 token 在 splitun-web 进程存续期间有效（重启服务后会重新生成）。systemd 部署可用
-        <code>journalctl -u splitun-web -n 20</code> 查看启动日志中的 token，或直接打开日志里带
-        <code>?token=</code> 的链接。token 只用于换取 HttpOnly 会话 cookie，不写入浏览器存储。
+        {vaultInitialized
+          ? 'SplitTun 每次进入都需要输入密码；解锁后绝对 5 分钟自动锁定，需要重新输入。密码同时用于加密保存服务器地址、用户名、VPN 密码与服务器列表。'
+          : '首次使用请设置 SplitTun 密码（至少 8 个字符）。它用于登录本机管理界面，并加密保存服务器地址、用户名、VPN 密码与服务器列表。'}
       </p>
 
       {#if loginNotice}
@@ -240,30 +287,44 @@
       {/if}
 
       <form class="auth-form" onsubmit={submitLogin}>
-        <label class="field" for="login-token">
-          启动 token
+        <label class="field" for="login-password">
+          SplitTun 密码
           <input
-            id="login-token"
+            id="login-password"
             class="input"
             type="password"
-            bind:value={token}
-            placeholder="粘贴启动时打印的 token"
-            autocomplete="off"
-            autocapitalize="none"
-            spellcheck="false"
+            bind:value={password}
+            placeholder={vaultInitialized ? '输入 SplitTun 密码' : '设置 SplitTun 密码'}
+            autocomplete={vaultInitialized ? 'current-password' : 'new-password'}
             disabled={loginBusy}
           />
         </label>
+        {#if !vaultInitialized}
+          <label class="field" for="login-password-confirm">
+            确认密码
+            <input
+              id="login-password-confirm"
+              class="input"
+              type="password"
+              bind:value={confirmPassword}
+              placeholder="再次输入 SplitTun 密码"
+              autocomplete="new-password"
+              disabled={loginBusy}
+            />
+          </label>
+        {/if}
         <button
           class="btn btn-primary btn-block"
           type="submit"
-          disabled={loginBusy || token.trim().length === 0}
+          disabled={loginBusy || password.length === 0}
         >
           {#if loginBusy}
             <span class="spinner spinner-sm"></span>
             验证中…
+          {:else if vaultInitialized}
+            进入 SplitTun
           {:else}
-            登录
+            设置密码并进入
           {/if}
         </button>
       </form>
@@ -533,15 +594,6 @@
     font-size: 13px;
     line-height: 1.65;
     color: var(--text-secondary);
-  }
-
-  .auth-desc code {
-    padding: 1px 5px;
-    border-radius: 5px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    font-family: var(--font-mono);
-    font-size: 12px;
   }
 
   .auth-form {

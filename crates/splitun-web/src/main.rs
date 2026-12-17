@@ -20,7 +20,6 @@ use vault::VaultCache;
 struct Args {
     listen: SocketAddr,
     socket: PathBuf,
-    token: Option<String>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -32,25 +31,14 @@ fn main() -> anyhow::Result<()> {
             args.listen
         );
     }
-    let token = match args.token {
-        Some(token) if !auth::startup_token_is_strong(&token) && !token.is_empty() => bail!(
-            "--token is too weak: use at least {} characters from at least {} distinct symbols",
-            auth::MIN_STARTUP_TOKEN_LEN,
-            auth::MIN_STARTUP_TOKEN_SYMBOLS
-        ),
-        Some(token) if !token.is_empty() => token,
-        Some(_) => bail!("--token must not be empty"),
-        None => auth::generate_token(),
-    };
-
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("failed to build tokio runtime")?;
-    runtime.block_on(async_main(args.listen, args.socket, token))
+    runtime.block_on(async_main(args.listen, args.socket))
 }
 
-async fn async_main(listen: SocketAddr, socket: PathBuf, token: String) -> anyhow::Result<()> {
+async fn async_main(listen: SocketAddr, socket: PathBuf) -> anyhow::Result<()> {
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("failed to bind Web UI on {listen}"))?;
@@ -61,7 +49,6 @@ async fn async_main(listen: SocketAddr, socket: PathBuf, token: String) -> anyho
     let state = AppState {
         daemon: DaemonClient::new(socket.clone()),
         port,
-        startup_token: Arc::new(token.clone()),
         vault: Arc::new(Mutex::new(VaultCache::new())),
         sessions: Arc::new(Mutex::new(auth::SessionStore::new())),
         login_limiter: Arc::new(Mutex::new(auth::LoginLimiter::new())),
@@ -69,7 +56,7 @@ async fn async_main(listen: SocketAddr, socket: PathBuf, token: String) -> anyho
         events: EventHub::new(),
     };
     eprintln!(
-        "SplitTun Web UI: http://127.0.0.1:{port}/?token={token}\n\
+        "SplitTun Web UI: http://127.0.0.1:{port}/\n\
          (daemon control socket: {})",
         socket.display()
     );
@@ -90,7 +77,6 @@ fn parse_args() -> anyhow::Result<Args> {
     let mut args = Args {
         listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787),
         socket: PathBuf::from(DEFAULT_SOCKET_PATH),
-        token: std::env::var("SPLITUN_WEB_TOKEN").ok(),
     };
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
@@ -109,17 +95,10 @@ fn parse_args() -> anyhow::Result<Args> {
                     .ok_or_else(|| anyhow!("--socket requires a path"))?;
                 args.socket = PathBuf::from(value);
             }
-            "--token" => {
-                let value = arguments
-                    .next()
-                    .ok_or_else(|| anyhow!("--token requires a value"))?;
-                args.token = Some(value);
-            }
             "-h" | "--help" => {
                 println!(
-                    "Usage: splitun-web [--listen 127.0.0.1:PORT] [--socket PATH] [--token TOKEN]\n\n\
-                     Serves the local Web UI on loopback. A startup token is generated and\n\
-                     printed to stderr unless --token or SPLITUN_WEB_TOKEN is provided."
+                    "Usage: splitun-web [--listen 127.0.0.1:PORT] [--socket PATH]\n\n\
+                     Serves the local Web UI on loopback. Log in with the SplitTun password."
                 );
                 std::process::exit(0);
             }

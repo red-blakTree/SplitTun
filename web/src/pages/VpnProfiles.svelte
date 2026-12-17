@@ -8,12 +8,14 @@
     deleteProfilePassword,
     disconnect,
     getProfiles,
+    getServers,
     setProfilePassword,
     updateProfile,
     type ConnectionState,
     type Profile,
     type ProfileCreateInput,
     type ProfileFields,
+    type ServerEntry,
   } from '../lib/api';
   import ConfirmDialog from '../lib/ConfirmDialog.svelte';
   import { connectionStore } from '../lib/connection.svelte';
@@ -39,6 +41,9 @@
   let profilesError = $state<string | null>(null);
   let initialized = $state(false);
   let loading = $state(false);
+  let servers = $state<ServerEntry[]>([]);
+  let serversLoaded = $state(false);
+  let serversError = $state<string | null>(null);
 
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
@@ -61,10 +66,6 @@
   let connectError = $state<string | null>(null);
   let connectInFlight = $state(false);
   let connectingProfileId = $state<string | null>(null);
-  let vaultWasUnlocked = $state(false);
-  let unlockPassword = $state('');
-  let unlockError = $state<string | null>(null);
-  let unlocking = $state(false);
 
   let disconnecting = $state(false);
 
@@ -106,29 +107,16 @@
     Boolean(
       connectTarget &&
         connectTarget.remember_password &&
-        connectTarget.has_saved_password &&
-        vault.unlocked,
+        connectTarget.has_saved_password,
     ),
   );
-  const connectNeedsUnlock = $derived(
-    Boolean(
-      connectTarget &&
-        connectTarget.remember_password &&
-        connectTarget.has_saved_password &&
-        vault.locked,
-    ),
-  );
-  const vaultAutoLocked = $derived(connectTarget !== null && vaultWasUnlocked && vault.locked);
 
   const passwordHint = $derived.by(() => {
     if (!form.remember_password) {
       return '未开启“记住密码”：即使填写密码，保存 profile 时也不会提交或保存；连接时再单独输入密码。';
     }
-    if (editingProfile?.has_saved_password && vault.unlocked) {
+    if (editingProfile?.has_saved_password) {
       return '该 profile 已保存密码：留空不修改；填写新密码并保存会覆盖已保存的密码。';
-    }
-    if (vault.locked) {
-      return 'Vault 当前已锁定：profile 仍可保存，但填写的密码不会被保存，并会提示先解锁 Vault。';
     }
     return '填写密码后，保存 profile 时会再调用密码接口，把密码加密保存到 daemon；留空则不保存密码。';
   });
@@ -146,17 +134,14 @@
     if (!target) {
       return '';
     }
-    if (target.remember_password && target.has_saved_password && vault.unlocked) {
-      return '该 profile 的密码已加密保存且 Vault 已解锁：留空即使用已保存的密码；输入密码则仅本次使用。';
-    }
-    if (target.remember_password && target.has_saved_password && vault.locked) {
-      return 'Vault 已锁定，无法使用已保存的密码。请输入本次连接密码，或在下方解锁 Vault。';
+    if (target.remember_password && target.has_saved_password) {
+      return '该 profile 的密码已加密保存：留空即使用已保存的密码；输入密码则仅本次使用。';
     }
     if (!target.remember_password) {
       return '未开启“记住密码”：请输入本次连接密码（仅本次使用，不保存）。';
     }
     if (target.has_saved_password) {
-      return '已保存的密码需要 profile 开启“记住密码”且 Vault 已解锁才能使用；请输入本次连接密码。';
+      return '已保存的密码需要 profile 开启“记住密码”才能使用；请输入本次连接密码。';
     }
     return '此 profile 尚未保存密码；请输入本次连接密码，或先编辑 profile 保存密码。';
   });
@@ -194,6 +179,17 @@
     return /connection cancelled by disconnect request/i.test(message);
   }
 
+  async function loadServers() {
+    serversError = null;
+    try {
+      const result = await getServers();
+      servers = result.servers;
+      serversLoaded = true;
+    } catch (err) {
+      serversError = friendlyErrorMessage(err);
+    }
+  }
+
   async function loadAll() {
     if (loading) {
       return;
@@ -203,15 +199,23 @@
     error = null;
     notice = null;
     try {
-      const [profilesResult] = await Promise.allSettled([
+      const [profilesResult, , serversResult] = await Promise.allSettled([
         getProfiles(),
         connectionStore.refresh(),
+        getServers(),
       ]);
       if (profilesResult.status === 'fulfilled') {
         profiles = profilesResult.value.profiles;
         profilesLoaded = true;
       } else {
         profilesError = friendlyErrorMessage(profilesResult.reason);
+      }
+      if (serversResult.status === 'fulfilled') {
+        servers = serversResult.value.servers;
+        serversLoaded = true;
+        serversError = null;
+      } else {
+        serversError = friendlyErrorMessage(serversResult.reason);
       }
       // 连接状态读取失败由 connectionStore.lastError 记录，并通过 statusErrorText 展示。
     } finally {
@@ -231,68 +235,24 @@
     connectTarget = profile;
     connectPassword = '';
     connectError = null;
-    unlockPassword = '';
-    unlockError = null;
-    vaultWasUnlocked = vault.unlocked;
   }
 
   function closeConnect() {
-    if (unlocking) {
-      return;
-    }
     connectTarget = null;
     // 密码只存在于本次对话框内存中，关闭即丢弃。
     connectPassword = '';
     connectError = null;
-    unlockPassword = '';
-    unlockError = null;
-    vaultWasUnlocked = false;
-  }
-
-  async function unlockVaultInline() {
-    if (unlocking) {
-      return;
-    }
-    if (!unlockPassword) {
-      unlockError = '请输入 Vault 主密码。';
-      return;
-    }
-    unlocking = true;
-    unlockError = null;
-    try {
-      await vault.unlock(unlockPassword);
-      unlockPassword = '';
-      vaultWasUnlocked = vault.unlocked;
-      // 不修改 connectPassword：解锁不会清空已输入的连接密码。
-    } catch (err) {
-      unlockError = friendlyErrorMessage(err);
-      if (err instanceof ApiError && err.status === 409) {
-        void vault.refresh().catch(() => {});
-      }
-    } finally {
-      unlocking = false;
-    }
-  }
-
-  function handleUnlockKeydown(event: KeyboardEvent) {
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      void unlockVaultInline();
-    }
   }
 
   async function submitConnect(event: SubmitEvent) {
     event.preventDefault();
     const target = connectTarget;
-    if (!target || connectInFlight || disconnecting || unlocking) {
+    if (!target || connectInFlight || disconnecting) {
       return;
     }
     const password = connectPassword;
     if (!password && !canUseSavedPassword) {
-      connectError =
-        vault.locked && target.remember_password && target.has_saved_password
-          ? 'Vault 已锁定且未输入密码。请先解锁 Vault，或输入本次连接密码。'
-          : '请输入本次连接密码。';
+      connectError = '请输入本次连接密码。';
       return;
     }
 
@@ -300,9 +260,6 @@
     connectTarget = null;
     connectPassword = '';
     connectError = null;
-    unlockPassword = '';
-    unlockError = null;
-    vaultWasUnlocked = false;
     error = null;
     notice = null;
     connectInFlight = true;
@@ -313,6 +270,7 @@
       try {
         await connectProfile(target.id, password || undefined);
         notice = `已连接：${profileName}`;
+        await loadServers();
       } catch (err) {
         if (isDisconnectCancellation(err)) {
           // 用户主动断开导致的取消不是故障。
@@ -377,8 +335,25 @@
       password: '',
     };
     formError = null;
-    unlockPassword = '';
-    unlockError = null;
+    formOpen = true;
+  }
+
+  function useServer(server: ServerEntry) {
+    if (actionBusy || !profilesLoaded) {
+      return;
+    }
+    editingProfile = null;
+    form = {
+      id: '',
+      name: server.host_name,
+      server_url: /^https?:\/\//.test(server.host_address)
+        ? server.host_address
+        : `https://${server.host_address}`,
+      username: '',
+      remember_password: false,
+      password: '',
+    };
+    formError = null;
     formOpen = true;
   }
 
@@ -396,8 +371,6 @@
       password: '',
     };
     formError = null;
-    unlockPassword = '';
-    unlockError = null;
     formOpen = true;
   }
 
@@ -488,13 +461,6 @@
     // profile 已保存。密码保存失败时保留弹窗与已填输入，并切换到编辑该 profile 后重试，避免重复创建。
     editingProfile = saved;
     if (typedPassword && remember) {
-      if (!vault.unlocked) {
-        notice = 'profile 已保存；密码未保存。';
-        formError =
-          'profile 已保存，但密码未保存：Vault 已锁定。请先解锁 Vault 后再次提交以保存密码（弹窗与已填内容会保留）。';
-        saving = false;
-        return;
-      }
       try {
         await setProfilePassword(saved.id, typedPassword);
         profiles = profiles.map((item) =>
@@ -535,10 +501,6 @@
     if (actionBusy) {
       return;
     }
-    if (vault.locked) {
-      error = 'Vault 已锁定，请先解锁后删除已保存密码。';
-      return;
-    }
     pendingPasswordDelete = profile;
     deletePasswordError = null;
   }
@@ -570,9 +532,6 @@
       void vault.refresh().catch(() => {});
     } catch (err) {
       deletePasswordError = friendlyErrorMessage(err);
-      if (err instanceof ApiError && err.status === 409) {
-        vault.markLocked();
-      }
     } finally {
       deletingPassword = false;
     }
@@ -602,15 +561,7 @@
       notice = `已删除 profile：${target.name}`;
       void connectionStore.refresh().catch(() => {});
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        deleteError =
-          target.has_saved_password && vault.locked
-            ? '无法删除：该 profile 存有已保存密码，但 Vault 当前已锁定。请先解锁 Vault 后重试。'
-            : friendlyErrorMessage(err);
-        void vault.refresh().catch(() => {});
-      } else {
-        deleteError = friendlyErrorMessage(err);
-      }
+      deleteError = friendlyErrorMessage(err);
     } finally {
       deleting = false;
     }
@@ -623,7 +574,7 @@
       <h1 class="page-title">VPN 配置</h1>
       <p class="page-subtitle">
         管理 VPN profile、记住密码与连接。profile 密码只在保存或连接时随请求提交，不写入浏览器存储；
-        已保存的密码由 daemon 的 Vault 加密保管；连接状态通过事件流实时更新。
+        服务器地址、用户名与已保存的密码由 daemon 使用 SplitTun 密码加密保管；连接状态通过事件流实时更新。
       </p>
     </div>
     <div class="page-actions">
@@ -747,6 +698,64 @@
       </div>
     </section>
 
+    <section class="card" aria-labelledby="servers-card-title">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title" id="servers-card-title">自动获取的服务器</h2>
+          <p class="card-subtitle">
+            每次连接成功后自动解析 VPN 服务器下发的 ServerList 并加密保存；解锁后在此显示，可一键填入新建 profile。
+          </p>
+        </div>
+        {#if serversLoaded && servers.length > 0}
+          <span class="badge badge-neutral">{servers.length} 个</span>
+        {/if}
+      </div>
+      {#if serversError}
+        <div class="banner banner-error card-banner" role="alert">
+          <span class="banner-icon"><Icon name="alert" size={16} /></span>
+          <span class="banner-text">读取服务器列表失败：{serversError}</span>
+        </div>
+      {/if}
+      {#if servers.length === 0}
+        <div class="empty-state">
+          <span class="empty-icon"><Icon name="shield" size={20} /></span>
+          <span class="empty-title">尚未获取到服务器列表</span>
+          <span class="empty-text">连接任一 profile 成功后，VPN 服务器下发的服务器列表会自动更新到这里。</span>
+        </div>
+      {:else}
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>服务器地址</th>
+                <th class="col-actions">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each servers as server (server.host_name + server.host_address)}
+                <tr>
+                  <td>{server.host_name}</td>
+                  <td><span class="mono break-all">{server.host_address}</span></td>
+                  <td class="col-actions">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onclick={() => useServer(server)}
+                      disabled={actionBusy || !profilesLoaded || !initialized}
+                    >
+                      <Icon name="plus" size={14} />
+                      新建 profile
+                    </button>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    </section>
+
     <section class="card" aria-labelledby="profiles-card-title">
       <div class="card-header">
         <div>
@@ -812,7 +821,7 @@
           </div>
         {:else}
           <p class="table-note muted small">
-            连接请求提交后不会阻塞，可在连接中取消或断开。已保存的密码需要 profile 开启“记住密码”且 Vault 已解锁才会被使用。
+            连接请求提交后不会阻塞，可在连接中取消或断开。已保存的密码需要 profile 开启“记住密码”才会被使用。
           </p>
           <div class="table-wrap">
             <table class="table">
@@ -891,10 +900,10 @@
                           <button
                             type="button"
                             class="icon-btn"
-                            title={vault.locked ? '解锁 Vault 后可删除已保存密码' : '删除已保存密码'}
+                            title="删除已保存密码"
                             aria-label={`删除 ${profile.name} 的已保存密码`}
                             onclick={() => openDeletePassword(profile)}
-                            disabled={actionBusy || vault.locked}
+                            disabled={actionBusy}
                           >
                             <Icon name="lock" size={16} />
                           </button>
@@ -1006,11 +1015,7 @@
             <span class="switch-track" aria-hidden="true"></span>
             <span>{form.remember_password ? '开启' : '关闭'}</span>
           </label>
-          <span class="hint">
-            {vault.locked
-              ? '当前 Vault 已锁定，需先解锁才能保存密码。'
-              : '开启后，保存时填写的密码会加密保存到 daemon。'}
-          </span>
+          <span class="hint">开启后，保存时填写的密码会加密保存到 daemon。</span>
         </div>
         <label class="field field-full">
           密码（仅随请求提交）
@@ -1025,52 +1030,6 @@
           <span class="hint">{passwordHint}</span>
         </label>
       </div>
-
-      {#if form.remember_password && vault.locked}
-        <div class="unlock-box">
-          <div class="unlock-head">
-            <Icon name="lock" size={14} />
-            <span>Vault 已锁定（包括弹窗打开期间自动锁定），保存密码前需要先解锁。</span>
-          </div>
-          {#if vault.initialized}
-            <div class="unlock-row">
-              <input
-                class="input"
-                type="password"
-                bind:value={unlockPassword}
-                placeholder="Vault 主密码"
-                aria-label="Vault 主密码"
-                autocomplete="current-password"
-                disabled={saving || unlocking}
-                onkeydown={handleUnlockKeydown}
-              />
-              <button
-                type="button"
-                class="btn btn-sm btn-primary"
-                onclick={() => void unlockVaultInline()}
-                disabled={saving || unlocking || unlockPassword.length === 0}
-              >
-                {#if unlocking}
-                  <span class="spinner spinner-sm"></span>
-                  解锁中…
-                {:else}
-                  <Icon name="unlock" size={14} />
-                  解锁 Vault
-                {/if}
-              </button>
-            </div>
-            <p class="muted small">解锁不会清空上面已填写的 profile 与密码，解锁后再次保存即可。</p>
-          {:else}
-            <p class="muted small">Vault 尚未设置主密码，请先关闭弹窗到“设置”页设置主密码；profile 仍可先保存，密码稍后补存。</p>
-          {/if}
-          {#if unlockError}
-            <div class="banner banner-error" role="alert">
-              <span class="banner-icon"><Icon name="alert" size={16} /></span>
-              <span class="banner-text">{unlockError}</span>
-            </div>
-          {/if}
-        </div>
-      {/if}
 
       {#if formError}
         <div class="banner banner-error" role="alert">
@@ -1100,7 +1059,6 @@
   <Modal
     title="连接 VPN"
     onclose={closeConnect}
-    dismissible={!unlocking}
     width="480px"
   >
     <form class="connect-form" onsubmit={submitConnect}>
@@ -1114,14 +1072,6 @@
           用户名：<span class="mono">{connectTarget.username}</span>
         </p>
       </div>
-      {#if vaultAutoLocked}
-        <div class="banner banner-warning" role="status">
-          <span class="banner-icon"><Icon name="info" size={16} /></span>
-          <span class="banner-text">
-            Vault 已在弹窗打开期间锁定，已保存的密码暂时不可用；已输入的连接密码仍保留。可在下方重新解锁 Vault，或直接使用本次输入的密码连接。
-          </span>
-        </div>
-      {/if}
       <label class="field field-full">
         密码（可选，仅本次使用）
         <input
@@ -1132,57 +1082,10 @@
             ? '留空使用已保存的密码'
             : '输入本次连接密码'}
           autocomplete="off"
-          disabled={unlocking}
           data-autofocus
         />
         <span class="hint">{connectHint}</span>
       </label>
-      {#if connectNeedsUnlock}
-        <div class="unlock-box">
-          <div class="unlock-head">
-            <Icon name="lock" size={14} />
-            <span>Vault 已锁定，使用已保存密码前需要先解锁。</span>
-          </div>
-          {#if vault.initialized}
-            <div class="unlock-row">
-              <input
-                class="input"
-                type="password"
-                bind:value={unlockPassword}
-                placeholder="Vault 主密码"
-                aria-label="Vault 主密码"
-                autocomplete="current-password"
-                disabled={unlocking}
-                onkeydown={handleUnlockKeydown}
-              />
-              <button
-                type="button"
-                class="btn btn-sm btn-primary"
-                onclick={() => void unlockVaultInline()}
-                disabled={unlocking || unlockPassword.length === 0}
-              >
-                {#if unlocking}
-                  <span class="spinner spinner-sm"></span>
-                  解锁中…
-                {:else}
-                  <Icon name="unlock" size={14} />
-                  解锁 Vault
-                {/if}
-              </button>
-            </div>
-          {:else}
-            <p class="muted small">
-              Vault 尚未设置主密码，暂时无法使用已保存的密码。请先到“设置”页的 Vault 面板设置主密码；本次可输入连接密码继续。
-            </p>
-          {/if}
-          {#if unlockError}
-            <div class="banner banner-error" role="alert">
-              <span class="banner-icon"><Icon name="alert" size={16} /></span>
-              <span class="banner-text">{unlockError}</span>
-            </div>
-          {/if}
-        </div>
-      {/if}
       {#if connectError}
         <div class="banner banner-error" role="alert">
           <span class="banner-icon"><Icon name="alert" size={16} /></span>
@@ -1194,14 +1097,13 @@
           type="button"
           class="btn btn-ghost"
           onclick={closeConnect}
-          disabled={unlocking}
         >
           取消
         </button>
         <button
           type="submit"
           class="btn btn-primary"
-          disabled={unlocking || (!connectPassword && !canUseSavedPassword)}
+          disabled={!connectPassword && !canUseSavedPassword}
         >
           <Icon name="power" size={15} />
           连接
@@ -1393,39 +1295,6 @@
 
   .connect-target-head strong {
     font-weight: 600;
-  }
-
-  .unlock-box {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 10px 12px;
-    border: 1px solid var(--warning-border);
-    border-radius: var(--radius-sm);
-    background: var(--warning-soft);
-  }
-
-  .unlock-head {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--warning);
-    font-size: 12.5px;
-    font-weight: 600;
-  }
-
-  .unlock-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .unlock-row .input {
-    flex: 1 1 180px;
-    min-height: 34px;
-    padding: 6px 10px;
-    font-size: 13px;
   }
 
   @media (max-width: 640px) {

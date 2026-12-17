@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use splitun_openconnect::{CancelHandle, SessionCallbacks, SessionConfig, TunnelConfig, run};
-use splitun_protocol::{DnsStatus, RuleAction, SecretString};
+use splitun_protocol::{DnsStatus, RuleAction, SecretString, ServerEntry};
 use tokio::sync::mpsc::UnboundedSender;
 use zeroize::Zeroizing;
 
@@ -52,6 +52,8 @@ pub enum VpnEvent {
     Stopped { error: Option<String> },
     /// Result of one cleanup attempt spawned by the daemon.
     CleanupFinished { error: Option<String> },
+    /// Server entries from the XML profile pushed by the VPN server.
+    ServerList { servers: Vec<ServerEntry> },
 }
 
 pub trait VpnSession: Send + Sync {
@@ -244,6 +246,7 @@ fn worker_main(
             let ever_connected = Arc::clone(&ever_connected);
             let connection_fresh = Arc::clone(&connection_fresh);
             move |config: TunnelConfig| -> Result<(), String> {
+                let servers = discovered_servers(&config);
                 let first = !ever_connected.swap(true, Ordering::SeqCst);
                 let result = if first {
                     runtime.block_on(session.tunnel_up(config))
@@ -257,6 +260,9 @@ fn worker_main(
                     return Err(error);
                 }
                 connection_fresh.store(true, Ordering::SeqCst);
+                if !servers.is_empty() {
+                    let _ = events.send(VpnEvent::ServerList { servers });
+                }
                 let _ = events.send(VpnEvent::Connected);
                 Ok(())
             }
@@ -267,8 +273,12 @@ fn worker_main(
             let events = events.clone();
             let connection_fresh = Arc::clone(&connection_fresh);
             move |config: TunnelConfig| -> Result<(), String> {
+                let servers = discovered_servers(&config);
                 runtime.block_on(session.tunnel_reconnected(config))?;
                 connection_fresh.store(true, Ordering::SeqCst);
+                if !servers.is_empty() {
+                    let _ = events.send(VpnEvent::ServerList { servers });
+                }
                 let _ = events.send(VpnEvent::Connected);
                 Ok(())
             }
@@ -328,6 +338,17 @@ fn worker_main(
         }
         backoff = (backoff * 2).min(RECONNECT_MAX_BACKOFF);
     }
+}
+
+fn discovered_servers(config: &TunnelConfig) -> Vec<ServerEntry> {
+    config
+        .server_list
+        .iter()
+        .map(|server| ServerEntry {
+            host_name: server.host_name.clone(),
+            host_address: server.host_address.clone(),
+        })
+        .collect()
 }
 
 fn duplicate_fd(fd: &OwnedFd) -> Result<OwnedFd, String> {

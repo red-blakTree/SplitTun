@@ -1,7 +1,8 @@
-//! Persistent profiles, rules and the encrypted password vault.
+//! Persistent profiles, rules and the encrypted vault.
 //!
-//! The daemon is the single writer. Profiles and rules are stored in
-//! `config.toml`; saved passwords live in `vault.json` as an Argon2id-derived
+//! The daemon is the single writer. Profile metadata and rules are stored in
+//! `config.toml`; profile server URLs, usernames, remembered passwords and the
+//! discovered server list live in `vault.json` as an Argon2id-derived
 //! AES-256-GCM envelope. The derived key is produced by the Web process and
 //! passed per operation; the daemon never stores it.
 
@@ -17,14 +18,19 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use splitun_protocol::{Profile, Rule, SecretString, VaultInfo};
+use splitun_protocol::{Profile, Rule, SecretString, ServerEntry, VaultInfo};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/splitun";
 pub const CONFIG_FILE_NAME: &str = "config.toml";
 pub const VAULT_FILE_NAME: &str = "vault.json";
-pub const CONFIG_SCHEMA_VERSION: u32 = 1;
-pub const VAULT_SCHEMA_VERSION: u32 = 1;
+/// Profile metadata without secret fields. Legacy schema 1 profiles still
+/// carry plaintext `server_url`/`username`; they are moved into the vault on
+/// the first operation that provides the vault key.
+pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+pub const LEGACY_CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const VAULT_SCHEMA_VERSION: u32 = 2;
+pub const LEGACY_VAULT_SCHEMA_VERSION: u32 = 1;
 
 /// Default Argon2id parameters, mirrored by the Web process.
 pub const VAULT_M_COST_KIB: u32 = 19_456;
@@ -36,12 +42,12 @@ const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
 const VAULT_KDF: &str = "argon2id";
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredConfig {
     schema_version: u32,
     #[serde(default)]
-    profiles: Vec<Profile>,
+    profiles: Vec<ProfileMeta>,
     #[serde(default)]
     rules: Vec<Rule>,
 }
@@ -56,7 +62,25 @@ impl Default for StoredConfig {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileMeta {
+    pub id: String,
+    pub name: String,
+    pub remember_password: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    username: Option<String>,
+}
+
+impl ProfileMeta {
+    fn has_plaintext(&self) -> bool {
+        self.server_url.is_some() || self.username.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VaultFile {
     schema_version: u32,
@@ -75,6 +99,46 @@ struct VaultFile {
     verifier: Option<String>,
     #[serde(default)]
     saved_profile_ids: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileSecrets {
+    server_url: String,
+    username: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VaultSecrets {
+    #[serde(default)]
+    passwords: BTreeMap<String, String>,
+    #[serde(default)]
+    profiles: BTreeMap<String, ProfileSecrets>,
+    #[serde(default)]
+    servers: Vec<ServerEntry>,
+}
+
+impl VaultSecrets {
+    fn is_empty(&self) -> bool {
+        self.passwords.is_empty() && self.profiles.is_empty() && self.servers.is_empty()
+    }
+}
+
+impl Drop for VaultSecrets {
+    fn drop(&mut self) {
+        for value in self.passwords.values_mut() {
+            value.zeroize();
+        }
+        for profile in self.profiles.values_mut() {
+            profile.server_url.zeroize();
+            profile.username.zeroize();
+        }
+        for server in &mut self.servers {
+            server.host_name.zeroize();
+            server.host_address.zeroize();
+        }
+    }
 }
 
 pub struct Store {
@@ -106,10 +170,20 @@ impl Store {
                 let config: StoredConfig = toml::from_str(&contents).map_err(|error| {
                     format!("failed to parse {}: {error}", config_path.display())
                 })?;
-                if config.schema_version != CONFIG_SCHEMA_VERSION {
+                if config.schema_version != CONFIG_SCHEMA_VERSION
+                    && config.schema_version != LEGACY_CONFIG_SCHEMA_VERSION
+                {
                     return Err(format!(
                         "unsupported config schema_version {} in {} (expected {CONFIG_SCHEMA_VERSION})",
                         config.schema_version,
+                        config_path.display()
+                    ));
+                }
+                if config.schema_version == CONFIG_SCHEMA_VERSION
+                    && config.profiles.iter().any(ProfileMeta::has_plaintext)
+                {
+                    return Err(format!(
+                        "{} contains plaintext profile credentials in schema_version {CONFIG_SCHEMA_VERSION}",
                         config_path.display()
                     ));
                 }
@@ -155,11 +229,7 @@ impl Store {
         &self.dir
     }
 
-    pub fn profiles(&self) -> Vec<Profile> {
-        self.config.profiles.clone()
-    }
-
-    pub fn profile(&self, id: &str) -> Option<Profile> {
+    pub fn profile_meta(&self, id: &str) -> Option<ProfileMeta> {
         self.config
             .profiles
             .iter()
@@ -167,14 +237,119 @@ impl Store {
             .cloned()
     }
 
+    fn has_legacy_plaintext(&self) -> bool {
+        self.config.schema_version != CONFIG_SCHEMA_VERSION
+            || self.config.profiles.iter().any(ProfileMeta::has_plaintext)
+    }
+
+    /// Move legacy schema 1 plaintext profile credentials into the vault.
+    /// The vault is written first so a failed config write cannot lose data.
+    fn migrate_legacy(&mut self, key: &str) -> Result<(), String> {
+        if !self.has_legacy_plaintext() {
+            return Ok(());
+        }
+        let mut secrets = self.decrypt_secrets(key)?;
+        let previous_config = self.config.clone();
+        for profile in &mut self.config.profiles {
+            if let (Some(server_url), Some(username)) =
+                (profile.server_url.take(), profile.username.take())
+            {
+                secrets.profiles.insert(
+                    profile.id.clone(),
+                    ProfileSecrets {
+                        server_url,
+                        username,
+                    },
+                );
+            }
+        }
+        let missing = self
+            .config
+            .profiles
+            .iter()
+            .find(|profile| !secrets.profiles.contains_key(&profile.id))
+            .map(|profile| profile.id.clone());
+        if let Some(missing) = missing {
+            self.config = previous_config;
+            return Err(format!(
+                "profile {missing:?} is missing server_url/username in legacy config"
+            ));
+        }
+        self.config.schema_version = CONFIG_SCHEMA_VERSION;
+        if let Err(error) = self.encrypt_and_save_secrets(&secrets, key) {
+            self.config = previous_config;
+            return Err(error);
+        }
+        if let Err(error) = self.save_config() {
+            self.config = previous_config;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn profiles_with_key(&mut self, key: &str) -> Result<Vec<Profile>, String> {
+        self.migrate_legacy(key)?;
+        let secrets = self.decrypt_secrets(key)?;
+        let mut profiles = Vec::with_capacity(self.config.profiles.len());
+        for meta in &self.config.profiles {
+            // Missing credentials are possible after the vault file was reset;
+            // list the profile with empty fields so it can be edited or deleted
+            // instead of making the whole profile list unreadable.
+            let (server_url, username) = secrets
+                .profiles
+                .get(&meta.id)
+                .map(|credentials| (credentials.server_url.clone(), credentials.username.clone()))
+                .unwrap_or_default();
+            profiles.push(Profile {
+                id: meta.id.clone(),
+                name: meta.name.clone(),
+                server_url,
+                username,
+                remember_password: meta.remember_password,
+            });
+        }
+        Ok(profiles)
+    }
+
     pub fn rules(&self) -> Vec<Rule> {
         self.config.rules.clone()
     }
 
-    pub fn set_profiles(&mut self, profiles: Vec<Profile>) -> Result<(), String> {
-        let previous = std::mem::replace(&mut self.config.profiles, profiles);
+    pub fn set_profiles(&mut self, profiles: Vec<Profile>, key: &str) -> Result<(), String> {
+        self.migrate_legacy(key)?;
+        let mut secrets = self.decrypt_secrets(key)?;
+        secrets.profiles = profiles
+            .iter()
+            .map(|profile| {
+                (
+                    profile.id.clone(),
+                    ProfileSecrets {
+                        server_url: profile.server_url.clone(),
+                        username: profile.username.clone(),
+                    },
+                )
+            })
+            .collect();
+        let previous_config = self.config.clone();
+        let previous_vault = self.vault.clone();
+        self.config.profiles = profiles
+            .into_iter()
+            .map(|profile| ProfileMeta {
+                id: profile.id,
+                name: profile.name,
+                remember_password: profile.remember_password,
+                server_url: None,
+                username: None,
+            })
+            .collect();
+        self.config.schema_version = CONFIG_SCHEMA_VERSION;
+        if let Err(error) = self.encrypt_and_save_secrets(&secrets, key) {
+            self.config = previous_config;
+            return Err(error);
+        }
         if let Err(error) = self.save_config() {
-            self.config.profiles = previous;
+            self.config = previous_config;
+            self.vault = previous_vault;
             return Err(error);
         }
         Ok(())
@@ -209,18 +384,18 @@ impl Store {
     }
 
     /// Check the master password from the stored verifier (or, for legacy
-    /// vaults written before verifiers existed, by decrypting the secrets).
-    pub fn verify_vault_key(&self, key: &str) -> Result<(), String> {
+    /// vaults written before verifiers existed, by decrypting the secrets),
+    /// then finish any pending plaintext profile migration.
+    pub fn verify_vault_key(&mut self, key: &str) -> Result<(), String> {
         let key_bytes = decode_key(key)?;
         if let Some(verifier) = &self.vault.verifier {
-            return verify_verifier(&key_bytes, verifier);
+            verify_verifier(&key_bytes, verifier)?;
+        } else if self.vault.ciphertext.is_some() {
+            let _secrets = self.decrypt_payload(&key_bytes)?;
+        } else {
+            return Err("vault master password is not set".into());
         }
-        if self.vault.ciphertext.is_some() {
-            let mut secrets = self.decrypt_payload(&key_bytes)?;
-            zeroize_secrets(&mut secrets);
-            return Ok(());
-        }
-        Err("vault master password is not set".into())
+        self.migrate_legacy(key)
     }
 
     /// Initialize the master password verifier on first use, or verify an
@@ -228,23 +403,24 @@ impl Store {
     pub fn set_vault_key(&mut self, key: &str) -> Result<(), String> {
         let key_bytes = decode_key(key)?;
         if self.vault.verifier.is_some() {
-            return verify_verifier(
+            verify_verifier(
                 &key_bytes,
                 self.vault.verifier.as_deref().unwrap_or_default(),
-            );
+            )?;
+        } else {
+            if self.vault.ciphertext.is_some() {
+                let _secrets = self.decrypt_payload(&key_bytes)?;
+            }
+            let verifier = encrypt_verifier(&key_bytes)?;
+            let previous = self.vault.clone();
+            self.vault.verifier = Some(verifier);
+            self.vault.schema_version = VAULT_SCHEMA_VERSION;
+            if let Err(error) = self.save_vault() {
+                self.vault = previous;
+                return Err(error);
+            }
         }
-        if self.vault.ciphertext.is_some() {
-            let mut secrets = self.decrypt_payload(&key_bytes)?;
-            zeroize_secrets(&mut secrets);
-        }
-        let verifier = encrypt_verifier(&key_bytes)?;
-        let previous = self.vault.verifier.clone();
-        self.vault.verifier = Some(verifier);
-        if let Err(error) = self.save_vault() {
-            self.vault.verifier = previous;
-            return Err(error);
-        }
-        Ok(())
+        self.migrate_legacy(key)
     }
 
     pub fn set_saved_password(
@@ -254,18 +430,16 @@ impl Store {
         key: &str,
     ) -> Result<(), String> {
         let mut secrets = self.decrypt_secrets(key)?;
-        secrets.insert(profile_id.to_owned(), password.expose().to_owned());
-        let result = self.encrypt_and_save_secrets(&mut secrets, key);
-        zeroize_secrets(&mut secrets);
-        result
+        secrets
+            .passwords
+            .insert(profile_id.to_owned(), password.expose().to_owned());
+        self.encrypt_and_save_secrets(&secrets, key)
     }
 
     pub fn delete_saved_password(&mut self, profile_id: &str, key: &str) -> Result<(), String> {
         let mut secrets = self.decrypt_secrets(key)?;
-        secrets.remove(profile_id);
-        let result = self.encrypt_and_save_secrets(&mut secrets, key);
-        zeroize_secrets(&mut secrets);
-        result
+        secrets.passwords.remove(profile_id);
+        self.encrypt_and_save_secrets(&secrets, key)
     }
 
     /// Decrypt one stored password. Returns `None` when no password is saved
@@ -276,12 +450,30 @@ impl Store {
         key: &str,
     ) -> Result<Option<SecretString>, String> {
         let mut secrets = self.decrypt_secrets(key)?;
-        let password = secrets.remove(profile_id);
-        zeroize_secrets(&mut secrets);
+        let password = secrets.passwords.remove(profile_id);
         Ok(password.map(SecretString::new))
     }
 
-    fn decrypt_secrets(&self, key: &str) -> Result<BTreeMap<String, String>, String> {
+    /// Apply a server list discovered during a successful connection and
+    /// return the stored list.
+    pub fn sync_server_list(
+        &mut self,
+        discovered: Option<Vec<ServerEntry>>,
+        key: &str,
+    ) -> Result<Vec<ServerEntry>, String> {
+        self.migrate_legacy(key)?;
+        if let Some(servers) = discovered
+            && !servers.is_empty()
+        {
+            let mut secrets = self.decrypt_secrets(key)?;
+            secrets.servers = servers;
+            self.encrypt_and_save_secrets(&secrets, key)?;
+        }
+        let secrets = self.decrypt_secrets(key)?;
+        Ok(secrets.servers.clone())
+    }
+
+    fn decrypt_secrets(&self, key: &str) -> Result<VaultSecrets, String> {
         let key = decode_key(key)?;
         if let Some(verifier) = &self.vault.verifier {
             verify_verifier(&key, verifier)?;
@@ -291,9 +483,9 @@ impl Store {
         self.decrypt_payload(&key)
     }
 
-    fn decrypt_payload(&self, key: &[u8]) -> Result<BTreeMap<String, String>, String> {
+    fn decrypt_payload(&self, key: &[u8]) -> Result<VaultSecrets, String> {
         let (Some(nonce), Some(ciphertext)) = (&self.vault.nonce, &self.vault.ciphertext) else {
-            return Ok(BTreeMap::new());
+            return Ok(VaultSecrets::default());
         };
         let nonce = BASE64
             .decode(nonce)
@@ -311,25 +503,33 @@ impl Store {
                 .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
                 .map_err(|_| "invalid master password or corrupted vault".to_string())?,
         );
-        serde_json::from_slice(&plaintext)
-            .map_err(|error| format!("corrupted vault payload: {error}"))
+        match serde_json::from_slice::<VaultSecrets>(&plaintext) {
+            Ok(secrets) => Ok(secrets),
+            Err(current_error) => serde_json::from_slice::<BTreeMap<String, String>>(&plaintext)
+                .map(|passwords| {
+                    let mut secrets = VaultSecrets::default();
+                    secrets.passwords = passwords;
+                    secrets
+                })
+                .map_err(|_| format!("corrupted vault payload: {current_error}")),
+        }
     }
 
     fn encrypt_and_save_secrets(
         &mut self,
-        secrets: &mut BTreeMap<String, String>,
+        secrets: &VaultSecrets,
         key: &str,
     ) -> Result<(), String> {
         let key = decode_key(key)?;
         if let Some(verifier) = &self.vault.verifier {
             verify_verifier(&key, verifier)?;
         }
-        let saved_profile_ids: Vec<String> = secrets.keys().cloned().collect();
+        let saved_profile_ids: Vec<String> = secrets.passwords.keys().cloned().collect();
         let (nonce, ciphertext) = if secrets.is_empty() {
             (None, None)
         } else {
             let plaintext = Zeroizing::new(
-                serde_json::to_vec(&*secrets)
+                serde_json::to_vec(secrets)
                     .map_err(|error| format!("failed to encode vault payload: {error}"))?,
             );
             let mut nonce = [0u8; NONCE_LEN];
@@ -341,21 +541,11 @@ impl Store {
                 .map_err(|_| "failed to encrypt vault".to_string())?;
             (Some(BASE64.encode(nonce)), Some(BASE64.encode(ciphertext)))
         };
-        let previous = VaultFile {
-            schema_version: self.vault.schema_version,
-            kdf: self.vault.kdf.clone(),
-            salt: self.vault.salt.clone(),
-            m_cost_kib: self.vault.m_cost_kib,
-            t_cost: self.vault.t_cost,
-            p_cost: self.vault.p_cost,
-            nonce: self.vault.nonce.clone(),
-            ciphertext: self.vault.ciphertext.clone(),
-            verifier: self.vault.verifier.clone(),
-            saved_profile_ids: self.vault.saved_profile_ids.clone(),
-        };
+        let previous = self.vault.clone();
         if self.vault.verifier.is_none() {
             self.vault.verifier = Some(encrypt_verifier(&key)?);
         }
+        self.vault.schema_version = VAULT_SCHEMA_VERSION;
         self.vault.nonce = nonce;
         self.vault.ciphertext = ciphertext;
         self.vault.saved_profile_ids = saved_profile_ids;
@@ -379,7 +569,9 @@ impl Store {
 }
 
 fn validate_vault(vault: &VaultFile, path: &Path) -> Result<(), String> {
-    if vault.schema_version != VAULT_SCHEMA_VERSION {
+    if vault.schema_version != VAULT_SCHEMA_VERSION
+        && vault.schema_version != LEGACY_VAULT_SCHEMA_VERSION
+    {
         return Err(format!(
             "unsupported vault schema_version {} in {} (expected {VAULT_SCHEMA_VERSION})",
             vault.schema_version,
@@ -457,12 +649,6 @@ fn decode_key(key: &str) -> Result<Zeroizing<Vec<u8>>, String> {
         return Err("vault key must be 32 bytes".into());
     }
     Ok(Zeroizing::new(bytes))
-}
-
-fn zeroize_secrets(secrets: &mut BTreeMap<String, String>) {
-    for value in secrets.values_mut() {
-        value.zeroize();
-    }
 }
 
 const VERIFIER_PLAINTEXT: &[u8] = b"splitun-vault-verifier-v1";
@@ -589,6 +775,8 @@ mod tests {
     fn profiles_and_rules_persist_across_reopen() {
         let dir = temp_dir("config");
         let mut store = Store::open(&dir).unwrap();
+        let key = test_key();
+        store.set_vault_key(&key).unwrap();
         let profile = Profile {
             id: "p1".into(),
             name: "work".into(),
@@ -596,7 +784,7 @@ mod tests {
             username: "alice".into(),
             remember_password: true,
         };
-        store.set_profiles(vec![profile.clone()]).unwrap();
+        store.set_profiles(vec![profile.clone()], &key).unwrap();
         let rule = Rule {
             match_rule: splitun_protocol::RuleMatch::Domain {
                 pattern: ".example.com".into(),
@@ -606,11 +794,113 @@ mod tests {
             enabled: true,
         };
         store.set_rules(vec![rule.clone()]).unwrap();
+        let config_contents = fs::read_to_string(dir.join(CONFIG_FILE_NAME)).unwrap();
+        assert!(
+            !config_contents.contains("vpn.example.com"),
+            "{config_contents}"
+        );
+        assert!(!config_contents.contains("alice"), "{config_contents}");
         drop(store);
 
-        let reopened = Store::open(&dir).unwrap();
-        assert_eq!(reopened.profiles(), vec![profile]);
+        let mut reopened = Store::open(&dir).unwrap();
+        assert_eq!(reopened.profiles_with_key(&key).unwrap(), vec![profile]);
+        assert!(reopened.profiles_with_key(&test_key()).is_ok());
+        let wrong = BASE64.encode([9u8; KEY_LEN]);
+        assert!(reopened.profiles_with_key(&wrong).is_err());
         assert_eq!(reopened.rules(), vec![rule]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_profiles_migrate_into_the_vault_on_key_use() {
+        let dir = temp_dir("migration");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(CONFIG_FILE_NAME),
+            "schema_version = 1\n[[profiles]]\nid = \"p1\"\nname = \"work\"\nserver_url = \"https://vpn.example.com\"\nusername = \"alice\"\nremember_password = false\n",
+        )
+        .unwrap();
+        let key = test_key();
+        let mut store = Store::open(&dir).unwrap();
+        // The plaintext stays on disk until a vault key is available.
+        assert!(
+            fs::read_to_string(dir.join(CONFIG_FILE_NAME))
+                .unwrap()
+                .contains("vpn.example.com")
+        );
+        store.set_vault_key(&key).unwrap();
+        let profiles = store.profiles_with_key(&key).unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].server_url, "https://vpn.example.com");
+        assert_eq!(profiles[0].username, "alice");
+        let config_contents = fs::read_to_string(dir.join(CONFIG_FILE_NAME)).unwrap();
+        assert!(
+            config_contents.contains("schema_version = 2"),
+            "{config_contents}"
+        );
+        assert!(
+            !config_contents.contains("vpn.example.com"),
+            "{config_contents}"
+        );
+        assert!(!config_contents.contains("alice"), "{config_contents}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovered_server_list_is_encrypted_and_synced() {
+        let dir = temp_dir("servers");
+        let mut store = Store::open(&dir).unwrap();
+        let key = test_key();
+        store.set_vault_key(&key).unwrap();
+        let discovered = vec![ServerEntry {
+            host_name: "Office".into(),
+            host_address: "vpn.example.com".into(),
+        }];
+        let synced = store
+            .sync_server_list(Some(discovered.clone()), &key)
+            .unwrap();
+        assert_eq!(synced, discovered);
+        let vault_contents = fs::read_to_string(dir.join(VAULT_FILE_NAME)).unwrap();
+        assert!(
+            !vault_contents.contains("vpn.example.com"),
+            "{vault_contents}"
+        );
+        // A sync without new discoveries keeps the stored list.
+        assert_eq!(store.sync_server_list(None, &key).unwrap(), discovered);
+        let wrong = BASE64.encode([9u8; KEY_LEN]);
+        assert!(store.sync_server_list(None, &wrong).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_vault_lists_profiles_without_revealing_credentials() {
+        let dir = temp_dir("reset");
+        let mut store = Store::open(&dir).unwrap();
+        let key = test_key();
+        store.set_vault_key(&key).unwrap();
+        store
+            .set_profiles(
+                vec![Profile {
+                    id: "p1".into(),
+                    name: "work".into(),
+                    server_url: "https://vpn.example.com".into(),
+                    username: "alice".into(),
+                    remember_password: true,
+                }],
+                &key,
+            )
+            .unwrap();
+        drop(store);
+        fs::remove_file(dir.join(VAULT_FILE_NAME)).unwrap();
+
+        let new_key = BASE64.encode([8u8; KEY_LEN]);
+        let mut reopened = Store::open(&dir).unwrap();
+        reopened.set_vault_key(&new_key).unwrap();
+        let profiles = reopened.profiles_with_key(&new_key).unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "work");
+        assert_eq!(profiles[0].server_url, "");
+        assert_eq!(profiles[0].username, "");
         let _ = fs::remove_dir_all(&dir);
     }
 

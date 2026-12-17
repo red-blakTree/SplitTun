@@ -1,6 +1,6 @@
-//! Startup token generation, Host/Origin validation and request authorization.
+//! Session tokens, Host/Origin validation and request authorization.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -14,29 +14,17 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
 
 use crate::server::AppState;
+use crate::vault::UNLOCK_TTL;
 
 pub const SESSION_COOKIE: &str = "splitun_session";
-/// Absolute lifetime of a browser session from login.
-pub const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+/// Absolute lifetime of a browser session from login. A session is tied to the
+/// cached unlock key and always expires together with it.
+pub const SESSION_TTL: Duration = UNLOCK_TTL;
 /// Upper bound on live sessions; the oldest session is evicted when full.
 pub const MAX_SESSIONS: usize = 64;
 /// Failed login attempts allowed per window before login is rate limited.
 pub const MAX_LOGIN_FAILURES: usize = 10;
 pub const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
-/// A caller-provided startup token must carry at least this much surface:
-/// 32 characters drawn from at least 16 distinct symbols.
-pub const MIN_STARTUP_TOKEN_LEN: usize = 32;
-pub const MIN_STARTUP_TOKEN_SYMBOLS: usize = 16;
-
-/// The startup token must be long and varied enough that guessing is not
-/// practical; a fixed token with 128 bits of entropy from base64/hex passes.
-pub fn startup_token_is_strong(token: &str) -> bool {
-    if token.chars().count() < MIN_STARTUP_TOKEN_LEN {
-        return false;
-    }
-    let symbols: HashSet<char> = token.chars().collect();
-    symbols.len() >= MIN_STARTUP_TOKEN_SYMBOLS
-}
 
 /// In-memory browser sessions with an absolute TTL and a hard capacity cap.
 #[derive(Default)]
@@ -130,19 +118,6 @@ pub fn generate_token() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-pub fn constant_time_eq(left: &str, right: &str) -> bool {
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut difference = 0u8;
-    for (left, right) in left.iter().zip(right) {
-        difference |= left ^ right;
-    }
-    difference == 0
-}
-
 pub fn allowed_hosts(state: &AppState) -> [String; 2] {
     [
         format!("127.0.0.1:{}", state.port),
@@ -173,12 +148,6 @@ pub fn origin_is_allowed(state: &AppState, origin: &str) -> bool {
         .any(|allowed| allowed == origin)
 }
 
-pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let token = value.strip_prefix("Bearer ")?;
-    Some(token.trim().to_owned())
-}
-
 pub fn session_cookie(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in value.split(';') {
@@ -192,11 +161,22 @@ pub fn session_cookie(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-fn token_is_valid(state: &AppState, token: &Option<String>) -> bool {
-    let Some(token) = token.as_deref() else {
+/// A session is live only while its cookie is known and the cached unlock key
+/// has not expired.
+pub fn session_is_live(state: &AppState, session: &str) -> bool {
+    let known = state
+        .sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(session);
+    if !known {
         return false;
-    };
-    constant_time_eq(token, &state.startup_token)
+    }
+    !state
+        .vault
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_locked()
 }
 
 /// Middleware applied to every request: reject unexpected Host headers so a
@@ -208,14 +188,12 @@ pub async fn host_guard(State(state): State<AppState>, request: Request, next: N
     next.run(request).await
 }
 
-/// Middleware for protected API routes. Uses a session cookie (browser) or a
-/// Bearer startup token (CLI/tests); state-changing browser requests must
-/// carry an allowed Origin header.
+/// Middleware for protected API routes. Requires a live session cookie whose
+/// unlock key has not expired; state-changing browser requests must carry an
+/// allowed Origin header.
 pub async fn auth_guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let headers = request.headers();
-    let bearer = bearer_token(headers);
     let cookie = session_cookie(headers);
-    let bearer_ok = token_is_valid(&state, &bearer);
     let cookie_ok = cookie.as_deref().is_some_and(|cookie| {
         state
             .sessions
@@ -223,7 +201,14 @@ pub async fn auth_guard(State(state): State<AppState>, request: Request, next: N
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains(cookie)
     });
-    if !bearer_ok && !cookie_ok {
+    let unlocked = {
+        let mut cache = state
+            .vault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !cache.is_locked()
+    };
+    if !cookie_ok || !unlocked {
         return error_response(StatusCode::UNAUTHORIZED, "authentication required");
     }
 
@@ -244,7 +229,7 @@ pub async fn auth_guard(State(state): State<AppState>, request: Request, next: N
     {
         return error_response(StatusCode::FORBIDDEN, "origin not allowed");
     }
-    if (mutating || is_upgrade) && origin.is_none() && !bearer_ok {
+    if (mutating || is_upgrade) && origin.is_none() {
         return error_response(StatusCode::FORBIDDEN, "missing Origin header");
     }
     next.run(request).await
@@ -262,13 +247,6 @@ pub fn error_response(status: StatusCode, message: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn constant_time_comparison_matches_only_equal_strings() {
-        assert!(constant_time_eq("abc", "abc"));
-        assert!(!constant_time_eq("abc", "abd"));
-        assert!(!constant_time_eq("abc", "ab"));
-    }
 
     #[test]
     fn generated_tokens_are_unique_and_url_safe() {
@@ -290,21 +268,6 @@ mod tests {
         assert_eq!(session_cookie(&headers).as_deref(), Some("abc123"));
         headers.insert(header::COOKIE, header::HeaderValue::from_static("other=1"));
         assert_eq!(session_cookie(&headers), None);
-    }
-
-    #[test]
-    fn bearer_token_is_extracted() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            header::HeaderValue::from_static("Bearer abc"),
-        );
-        assert_eq!(bearer_token(&headers).as_deref(), Some("abc"));
-        headers.insert(
-            header::AUTHORIZATION,
-            header::HeaderValue::from_static("Basic abc"),
-        );
-        assert_eq!(bearer_token(&headers), None);
     }
 
     #[test]
@@ -340,14 +303,5 @@ mod tests {
         let blocked_at = now + Duration::from_secs(MAX_LOGIN_FAILURES as u64);
         assert!(limiter.is_limited_at(blocked_at));
         assert!(!limiter.is_limited_at(blocked_at + LOGIN_FAILURE_WINDOW + Duration::from_secs(1)));
-    }
-
-    #[test]
-    fn fixed_startup_tokens_need_length_and_symbol_diversity() {
-        assert!(!startup_token_is_strong("test-token"));
-        assert!(!startup_token_is_strong(&"a".repeat(64)));
-        assert!(!startup_token_is_strong("short-but-distinct-0123456789"));
-        assert!(startup_token_is_strong("0123456789abcdef0123456789abcdef"));
-        assert!(startup_token_is_strong(&generate_token()));
     }
 }

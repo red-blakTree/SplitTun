@@ -1,6 +1,6 @@
-// Vault 共享状态。派生密钥只由 splitun-web 后端缓存，前端只保存解锁状态与
+// SplitTun 密码解锁状态。派生密钥只由 splitun-web 后端缓存，前端只保存解锁状态与
 // 绝对过期时间（用于展示 300 秒倒计时），从不接触或保存密钥本身。
-import { getVault, lockVault, unlockVault, type VaultStatus } from './api';
+import { getVault, type VaultStatus } from './api';
 
 class VaultStore {
   locked = $state(true);
@@ -61,25 +61,7 @@ class VaultStore {
     }
   }
 
-  async unlock(password: string, create = false): Promise<void> {
-    const result = await unlockVault(password, create);
-    this.loaded = true;
-    this.initialized = true;
-    if (result.locked) {
-      this.setLocked();
-      return;
-    }
-    this.locked = false;
-    // 后端返回绝对剩余秒数（解锁成功时为 300）；以此建立本地截止时间。
-    this.startCountdown(result.expires_in_seconds);
-  }
-
-  async lock(): Promise<void> {
-    await lockVault();
-    this.setLocked();
-  }
-
-  /** 后端返回 409（Vault 未解锁）时调用，校正本地状态。 */
+  /** 会话已锁定或过期时调用，校正本地状态。 */
   markLocked(): void {
     this.setLocked();
   }

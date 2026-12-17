@@ -6,7 +6,7 @@
 
 use splitun_protocol::{
     AppInfo, ConnectionInfo, ConnectionState, DaemonState, DnsStatus, Request, Response, Rule,
-    SecretString, SystemInfo,
+    SecretString, ServerEntry, SystemInfo,
 };
 use std::fs;
 use std::io;
@@ -274,6 +274,7 @@ struct Daemon {
     rule_apply_tx: Option<mpsc::UnboundedSender<RuleApplyJob>>,
     kill_switch_armed: bool,
     state_tx: watch::Sender<DaemonState>,
+    pending_server_list: Option<Vec<ServerEntry>>,
 }
 
 impl Daemon {
@@ -305,6 +306,7 @@ impl Daemon {
             cleanup_errors: Vec::new(),
             rule_apply_tx: None,
             kill_switch_armed: false,
+            pending_server_list: None,
             state_tx: watch::channel(DaemonState {
                 connection: ConnectionInfo {
                     state: ConnectionState::Idle,
@@ -365,15 +367,26 @@ impl Daemon {
             Request::GetRules { .. } => {
                 let _ = reply.send(Response::rules(self.rules.clone()));
             }
-            Request::GetProfiles { .. } => {
-                let _ = reply.send(Response::profiles(self.store.profiles()));
+            Request::GetProfiles { vault_key, .. } => {
+                match self.store.profiles_with_key(vault_key.expose()) {
+                    Ok(profiles) => {
+                        let _ = reply.send(Response::profiles(profiles));
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Response::error(error));
+                    }
+                }
             }
-            Request::SetProfiles { profiles, .. } => {
+            Request::SetProfiles {
+                profiles,
+                vault_key,
+                ..
+            } => {
                 if let Err(error) = validate_profiles(&profiles) {
                     let _ = reply.send(Response::error(error));
                     return;
                 }
-                match self.store.set_profiles(profiles) {
+                match self.store.set_profiles(profiles, vault_key.expose()) {
                     Ok(()) => {
                         let _ = reply.send(Response::ok());
                     }
@@ -412,7 +425,7 @@ impl Daemon {
                 vault_key,
                 ..
             } => {
-                let Some(profile) = self.store.profile(&profile_id) else {
+                let Some(profile) = self.store.profile_meta(&profile_id) else {
                     let _ = reply.send(Response::error(format!(
                         "unknown profile id {profile_id:?}"
                     )));
@@ -455,6 +468,20 @@ impl Daemon {
                     )));
                 }
             },
+            Request::GetServerList { vault_key, .. } => {
+                let discovered = self.pending_server_list.clone();
+                match self.store.sync_server_list(discovered, vault_key.expose()) {
+                    Ok(servers) => {
+                        self.pending_server_list = None;
+                        let _ = reply.send(Response::server_list(servers));
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Response::error(format!(
+                            "failed to update server list: {error}"
+                        )));
+                    }
+                }
+            }
             Request::GetDnsStatus { .. } => {
                 let status = match self.session.as_ref() {
                     Some(session) => session.dns_status().await,
@@ -540,43 +567,49 @@ impl Daemon {
         &mut self,
         profile_id: String,
         password: Option<SecretString>,
-        vault_key: Option<SecretString>,
+        vault_key: SecretString,
         reply: oneshot::Sender<Response>,
     ) {
-        let Some(profile) = self.store.profile(&profile_id) else {
+        let Some(meta) = self.store.profile_meta(&profile_id) else {
             let _ = reply.send(Response::error(format!(
                 "unknown profile id {profile_id:?}"
             )));
             return;
         };
+        let profile = match self.store.profiles_with_key(vault_key.expose()) {
+            Ok(profiles) => match profiles.into_iter().find(|item| item.id == profile_id) {
+                Some(profile) => profile,
+                None => {
+                    let _ = reply.send(Response::error(format!(
+                        "unknown profile id {profile_id:?}"
+                    )));
+                    return;
+                }
+            },
+            Err(error) => {
+                let _ = reply.send(Response::error(error));
+                return;
+            }
+        };
         let password = match password {
             Some(password) => password,
-            None if !profile.remember_password => {
+            None if !meta.remember_password => {
                 let _ = reply.send(Response::error(format!(
                     "profile {:?} does not remember its password",
-                    profile.name
+                    meta.name
                 )));
                 return;
             }
-            None => match vault_key {
-                Some(vault_key) => match self.store.saved_password(&profile_id, vault_key.expose())
-                {
-                    Ok(Some(password)) => password,
-                    Ok(None) => {
-                        let _ = reply.send(Response::error(format!(
-                            "no saved password for profile {profile_id:?}"
-                        )));
-                        return;
-                    }
-                    Err(error) => {
-                        let _ = reply.send(Response::error(error));
-                        return;
-                    }
-                },
-                None => {
-                    let _ = reply.send(Response::error(
-                        "a password or an unlocked vault key is required",
-                    ));
+            None => match self.store.saved_password(&profile_id, vault_key.expose()) {
+                Ok(Some(password)) => password,
+                Ok(None) => {
+                    let _ = reply.send(Response::error(format!(
+                        "no saved password for profile {profile_id:?}"
+                    )));
+                    return;
+                }
+                Err(error) => {
+                    let _ = reply.send(Response::error(error));
                     return;
                 }
             },
@@ -868,6 +901,15 @@ impl Daemon {
             }
             VpnEvent::Stopped { error } => self.handle_stopped(error),
             VpnEvent::CleanupFinished { error } => self.handle_cleanup_finished(error),
+            VpnEvent::ServerList { servers } => {
+                if !servers.is_empty() {
+                    tracing::debug!(
+                        "received {} server list entries from the VPN server",
+                        servers.len()
+                    );
+                    self.pending_server_list = Some(servers);
+                }
+            }
         }
     }
 
@@ -2143,7 +2185,13 @@ mod tests {
         assert_eq!(read_response(&mut client).await, Response::ok());
         send_line(
             &mut client,
-            r#"{"type":"set_profiles","protocol_version":1,"profiles":[{"id":"p1","name":"work","server_url":"https://vpn.example.com","username":"alice","remember_password":true}]}"#,
+            r#"{"type":"set_vault_key","protocol_version":1,"vault_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#,
+        )
+        .await;
+        assert_eq!(read_response(&mut client).await, Response::ok());
+        send_line(
+            &mut client,
+            r#"{"type":"set_profiles","protocol_version":1,"profiles":[{"id":"p1","name":"work","server_url":"https://vpn.example.com","username":"alice","remember_password":true}],"vault_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#,
         )
         .await;
         assert_eq!(read_response(&mut client).await, Response::ok());
@@ -2170,7 +2218,7 @@ mod tests {
         }
         send_line(
             &mut client,
-            r#"{"type":"get_profiles","protocol_version":1}"#,
+            r#"{"type":"get_profiles","protocol_version":1,"vault_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#,
         )
         .await;
         match read_response(&mut client).await {
@@ -2193,11 +2241,14 @@ mod tests {
         let mut client = connect(&socket.path).await;
         let key = base64::engine::general_purpose::STANDARD.encode([3u8; 32]);
 
-        send_line(&mut client, r#"{"type":"set_profiles","protocol_version":1,"profiles":[{"id":"p1","name":"work","server_url":"https://vpn.example.com","username":"alice","remember_password":true}]}"#).await;
-        assert_eq!(read_response(&mut client).await, Response::ok());
         let set_key =
             format!(r#"{{"type":"set_vault_key","protocol_version":1,"vault_key":"{key}"}}"#);
         send_line(&mut client, &set_key).await;
+        assert_eq!(read_response(&mut client).await, Response::ok());
+        let set_profiles = format!(
+            r#"{{"type":"set_profiles","protocol_version":1,"profiles":[{{"id":"p1","name":"work","server_url":"https://vpn.example.com","username":"alice","remember_password":true}}],"vault_key":"{key}"}}"#
+        );
+        send_line(&mut client, &set_profiles).await;
         assert_eq!(read_response(&mut client).await, Response::ok());
         let set_password = format!(
             r#"{{"type":"set_saved_password","protocol_version":1,"profile_id":"p1","password":"s3cret","vault_key":"{key}"}}"#
@@ -2240,6 +2291,64 @@ mod tests {
         assert_eq!(read_response(&mut client).await, Response::ok());
         drop(client);
         expect_exit(daemon).await;
+    }
+
+    #[tokio::test]
+    async fn discovered_server_list_is_persisted_through_protocol() {
+        use base64::Engine as _;
+        let dir = temp_state_dir("server-list");
+        let key = base64::engine::general_purpose::STANDARD.encode([5u8; 32]);
+        let mut store = Store::open(&dir).unwrap();
+        store.set_vault_key(&key).unwrap();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut daemon = Daemon::new(
+            Arc::new(FakeEngine {
+                mode: FakeStart::Connected,
+                reject_rules: false,
+                shutdown_failures: 0,
+            }),
+            event_tx,
+            store,
+        )
+        .unwrap();
+        let discovered = vec![ServerEntry {
+            host_name: "Office".into(),
+            host_address: "vpn.example.com".into(),
+        }];
+        daemon.handle_event(VpnEvent::ServerList {
+            servers: discovered.clone(),
+        });
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        daemon
+            .handle_request(
+                Ok(Request::GetServerList {
+                    protocol_version: 1,
+                    vault_key: SecretString::new(key.clone()),
+                }),
+                self_peer(),
+                reply_tx,
+            )
+            .await;
+        match reply_rx.await.unwrap() {
+            Response::ServerList { servers, .. } => assert_eq!(servers, discovered),
+            other => panic!("expected server list, got {other:?}"),
+        }
+
+        let wrong = base64::engine::general_purpose::STANDARD.encode([6u8; 32]);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        daemon
+            .handle_request(
+                Ok(Request::GetServerList {
+                    protocol_version: 1,
+                    vault_key: SecretString::new(wrong),
+                }),
+                self_peer(),
+                reply_tx,
+            )
+            .await;
+        assert!(matches!(reply_rx.await.unwrap(), Response::Error { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

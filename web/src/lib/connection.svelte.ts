@@ -67,7 +67,7 @@ class ConnectionStore {
   /** 最近一次已知的 daemon 连接状态；尚未加载时为 null（未知）。 */
   state = $state<ConnectionState | null>(null);
   connection = $state<ConnectionInfo | null>(null);
-  /** 全量 SystemInfo（版本、daemon socket、Vault 字段等）；事件到达时同步其中的状态字段。 */
+  /** 全量 SystemInfo（版本、daemon socket、解锁状态等）；事件到达时同步其中的状态字段。 */
   system = $state<SystemInfo | null>(null);
   killSwitch = $state(false);
   cleanupPending = $state(false);

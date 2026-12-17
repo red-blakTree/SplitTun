@@ -47,9 +47,22 @@ export interface VaultStatus {
   saved_profile_ids: string[];
 }
 
-export interface VaultUnlockResult {
-  locked: boolean;
+export interface AuthStatus {
+  initialized: boolean;
+}
+
+export interface LoginResult {
+  ok: boolean;
   expires_in_seconds: number;
+}
+
+export interface ServerEntry {
+  host_name: string;
+  host_address: string;
+}
+
+export interface ServerList {
+  servers: ServerEntry[];
 }
 
 export interface Profile {
@@ -158,7 +171,7 @@ interface RequestOptions {
 
 let unauthorizedHandler: (() => void) | null = null;
 
-/** 注册全局 401 回调（用于会话失效时切回 token 输入页）。 */
+/** 注册全局 401 回调（用于会话失效时切回 SplitTun 密码登录页）。 */
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
 }
@@ -229,10 +242,14 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 
 // ---- 认证 / 会话 ----
 
-export function login(token: string): Promise<OkResponse> {
-  return request<OkResponse>(`${API_BASE}/login`, {
+export function getAuthStatus(): Promise<AuthStatus> {
+  return request<AuthStatus>(`${API_BASE}/auth/status`, { skipAuthHandler: true });
+}
+
+export function login(password: string, create = false): Promise<LoginResult> {
+  return request<LoginResult>(`${API_BASE}/login`, {
     method: 'POST',
-    body: { token },
+    body: create ? { password, create: true } : { password },
     skipAuthHandler: true,
   });
 }
@@ -250,17 +267,6 @@ export function getSystem(): Promise<SystemInfo> {
 
 export function getVault(): Promise<VaultStatus> {
   return request<VaultStatus>(`${API_BASE}/vault`);
-}
-
-export function unlockVault(password: string, create = false): Promise<VaultUnlockResult> {
-  return request<VaultUnlockResult>(`${API_BASE}/vault/unlock`, {
-    method: 'POST',
-    body: create ? { password, create: true } : { password },
-  });
-}
-
-export function lockVault(): Promise<{ locked: boolean }> {
-  return request<{ locked: boolean }>(`${API_BASE}/vault/lock`, { method: 'POST' });
 }
 
 // ---- Profiles ----
@@ -297,6 +303,12 @@ export function deleteProfilePassword(id: string): Promise<OkResponse> {
   return request<OkResponse>(`${API_BASE}/profiles/${encodeURIComponent(id)}/password`, {
     method: 'DELETE',
   });
+}
+
+// ---- 服务器列表 ----
+
+export function getServers(): Promise<ServerList> {
+  return request<ServerList>(`${API_BASE}/servers`);
 }
 
 // ---- 连接 ----
@@ -363,4 +375,3 @@ export function stateStreamUrl(): string {
 export function openStateStream(): WebSocket {
   return new WebSocket(stateStreamUrl());
 }
-

@@ -17,35 +17,30 @@ interface ErrorMapping {
 // 顺序有意义：更具体的规则放前面。
 const MAPPINGS: ErrorMapping[] = [
   {
-    pattern: /invalid startup token/i,
-    message:
-      '启动 token 不正确或已失效（splitun-web 重启后会重新生成 token）。请运行 journalctl -u splitun-web -n 20 查看最新 token。',
-  },
-  {
     pattern: /origin not allowed/i,
     message: '请求来源不被 splitun-web 接受。请通过 http://127.0.0.1:8787 打开管理界面后重试。',
   },
   {
-    pattern: /invalid master password/i,
+    pattern: /invalid SplitTun password|invalid master password/i,
     message:
-      '主密码不正确。请重新输入；如果已忘记主密码，需要按“忘记主密码”说明重置 Vault（已保存的 VPN 密码会丢失）。',
+      'SplitTun 密码不正确。请重新输入；如果已忘记密码，需要按“忘记 SplitTun 密码”说明重置（加密保存的服务器地址、用户名与 VPN 密码会丢失）。',
   },
   {
-    pattern: /master password is not set/i,
-    message: '尚未设置主密码。请先在 Vault 面板设置主密码后重试。',
+    pattern: /SplitTun password is not set|master password is not set/i,
+    message: '尚未设置 SplitTun 密码。请刷新页面并设置密码后重试。',
   },
   {
     pattern: /unlock the vault before deleting this profile/i,
-    message: '该 VPN 配置存有已保存密码，删除前需要先解锁 Vault。',
+    message: '无法删除该 VPN 配置：会话已锁定，请重新输入 SplitTun 密码登录后重试。',
   },
   {
     pattern: /unlock the vault before disabling remember_password/i,
-    message: '该 VPN 配置存有已保存密码，关闭“记住密码”前需要先解锁 Vault。',
+    message: '无法修改该 VPN 配置：会话已锁定，请重新输入 SplitTun 密码登录后重试。',
   },
   {
     pattern:
       /vault is locked|vault locked|a password or an unlocked vault key is required|unlock the vault before/i,
-    message: 'Vault 已锁定。请先在 Vault 面板解锁主密码后重试。',
+    message: 'SplitTun 已锁定或会话已超时。请重新输入 SplitTun 密码登录。',
   },
   {
     pattern: /failed to apply rules|failed to restore saved rules/i,
@@ -130,7 +125,7 @@ const MAPPINGS: ErrorMapping[] = [
   },
   {
     pattern: /failed to derive vault key|vault error:|corrupted vault|invalid vault kdf/i,
-    message: 'Vault 操作失败（密钥派生或数据校验出错）。请确认主密码正确；如果数据损坏，可能需要按“忘记主密码”说明重置 Vault。',
+    message: 'SplitTun 密码操作失败（密钥派生或数据校验出错）。请确认密码正确；如果数据损坏，可能需要按“忘记 SplitTun 密码”说明重置。',
   },
 ];
 
@@ -140,7 +135,7 @@ function statusMessage(error: unknown): string | null {
   }
   switch (error.status) {
     case 401:
-      return '会话已失效。请重新输入启动 token 登录。';
+      return 'SplitTun 已锁定或会话已失效。请重新输入 SplitTun 密码登录。';
     case 502:
     case 503:
       return '无法连接 SplitTun daemon（或 daemon 暂不可用）。请确认 splitun.socket 与服务状态后重试。';

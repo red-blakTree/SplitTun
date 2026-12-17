@@ -55,6 +55,13 @@ pub struct Ipv4Config {
     pub prefix_len: u8,
 }
 
+/// One server entry from the AnyConnect XML profile supplied by the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredServer {
+    pub host_name: String,
+    pub host_address: String,
+}
+
 /// Owned copy of the tunnel parameters reported by libopenconnect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelConfig {
@@ -68,6 +75,8 @@ pub struct TunnelConfig {
     /// Transport endpoints observed while connecting (server/proxy sockets).
     /// They must bypass the split tunnel and any VPN DNS mark conflict.
     pub transport_addrs: Vec<IpAddr>,
+    /// Server list entries from the XML profile pushed by the VPN server.
+    pub server_list: Vec<DiscoveredServer>,
 }
 
 pub struct SessionConfig {
@@ -175,6 +184,7 @@ struct CallbackContext {
     auth_attempts: Cell<u32>,
     username_submitted: Cell<bool>,
     password_submitted: Cell<bool>,
+    server_list: RefCell<Vec<DiscoveredServer>>,
 }
 
 impl CallbackContext {
@@ -220,13 +230,14 @@ impl CallbackContext {
         }
 
         let transport_addrs: Vec<IpAddr> = self.transport_addrs.borrow().iter().copied().collect();
-        let config = match unsafe { read_tunnel_config(vpninfo, &transport_addrs) } {
+        let mut config = match unsafe { read_tunnel_config(vpninfo, &transport_addrs) } {
             Ok(config) => config,
             Err(error) => {
                 self.fail(error);
                 return;
             }
         };
+        config.server_list = self.server_list.borrow().clone();
 
         let result = {
             let mut callbacks = self.callbacks.borrow_mut();
@@ -478,12 +489,142 @@ extern "C" fn validate_peer_cert_cb(privdata: *mut c_void, reason: *const c_char
 }
 
 extern "C" fn write_new_config_cb(
-    _privdata: *mut c_void,
-    _buf: *const c_char,
-    _buflen: c_int,
+    privdata: *mut c_void,
+    buf: *const c_char,
+    buflen: c_int,
 ) -> c_int {
-    // M0 does not persist server-provided configuration.
+    // The server-pushed XML profile may carry a ServerList. Parsing failures
+    // are ignored: the server list is informational and must never break an
+    // otherwise working connection. Never log the XML content itself.
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let Some(context) = context_from(privdata) else {
+            return;
+        };
+        if buf.is_null() || buflen <= 0 {
+            return;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), buflen as usize) };
+        let xml = String::from_utf8_lossy(bytes);
+        let servers = parse_server_list(&xml);
+        if !servers.is_empty() {
+            *context.server_list.borrow_mut() = servers;
+        }
+    }));
+    if result.is_err() {
+        tracing::debug!(
+            target: "splitun::openconnect",
+            "failed to process the server-provided configuration"
+        );
+    }
     0
+}
+
+fn parse_server_list(xml: &str) -> Vec<DiscoveredServer> {
+    let mut servers = Vec::new();
+    for server_list in element_contents(xml, "ServerList") {
+        for entry in element_contents(server_list, "HostEntry") {
+            let host_name = child_text(entry, "HostName");
+            let host_address = child_text(entry, "HostAddress");
+            if host_address.is_empty() {
+                continue;
+            }
+            let host_name = if host_name.is_empty() {
+                host_address.clone()
+            } else {
+                host_name
+            };
+            let server = DiscoveredServer {
+                host_name,
+                host_address,
+            };
+            if !servers.contains(&server) {
+                servers.push(server);
+            }
+        }
+    }
+    servers
+}
+
+/// Return the raw contents of every `<tag ...>...</tag>` element in `xml`.
+/// The AnyConnect profile format is simple enough that a full XML parser is
+/// unnecessary here; unmatched or unrelated tags are ignored.
+fn element_contents<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut contents = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(&open) {
+        let after = &rest[start + open.len()..];
+        let Some(first) = after.chars().next() else {
+            break;
+        };
+        if first != '>' && first != '/' && !first.is_whitespace() {
+            rest = after;
+            continue;
+        }
+        let Some(open_end) = after.find('>') else {
+            break;
+        };
+        if after[..open_end].trim_end().ends_with('/') {
+            rest = &after[open_end + 1..];
+            continue;
+        }
+        let body = &after[open_end + 1..];
+        let Some(close_at) = body.find(&close) else {
+            break;
+        };
+        contents.push(&body[..close_at]);
+        rest = &body[close_at + close.len()..];
+    }
+    contents
+}
+
+fn child_text(element: &str, tag: &str) -> String {
+    element_contents(element, tag)
+        .first()
+        .map(|raw| decode_xml_text(raw).trim().to_owned())
+        .unwrap_or_default()
+}
+
+fn decode_xml_text(raw: &str) -> String {
+    let mut decoded = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(position) = rest.find('&') {
+        decoded.push_str(&rest[..position]);
+        let after = &rest[position + 1..];
+        let Some(end) = after.find(';') else {
+            decoded.push('&');
+            rest = after;
+            continue;
+        };
+        let entity = &after[..end];
+        let value = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|code| u32::from_str_radix(code, 16).ok())
+                .or_else(|| {
+                    entity
+                        .strip_prefix('#')
+                        .and_then(|code| code.parse::<u32>().ok())
+                })
+                .and_then(char::from_u32),
+        };
+        if let Some(value) = value {
+            decoded.push(value);
+            rest = &after[end + 1..];
+        } else {
+            decoded.push('&');
+            rest = after;
+        }
+    }
+    decoded.push_str(rest);
+    decoded
 }
 
 extern "C" fn process_auth_form_cb(privdata: *mut c_void, form: *mut ffi::oc_auth_form) -> c_int {
@@ -647,6 +788,7 @@ unsafe fn read_tunnel_config(
         server_ip,
         dns_servers,
         transport_addrs: transport_addrs.into_iter().collect(),
+        server_list: Vec::new(),
     })
 }
 
@@ -687,6 +829,7 @@ pub fn run(
         auth_attempts: Cell::new(0),
         username_submitted: Cell::new(false),
         password_submitted: Cell::new(false),
+        server_list: RefCell::new(Vec::new()),
         protect_socket_mark: config.protect_socket_mark,
         transport_addrs: RefCell::new(BTreeSet::new()),
     });
@@ -850,6 +993,7 @@ mod tests {
             auth_attempts: Cell::new(0),
             username_submitted: Cell::new(false),
             password_submitted: Cell::new(false),
+            server_list: RefCell::new(Vec::new()),
             protect_socket_mark: None,
             transport_addrs: RefCell::new(BTreeSet::new()),
         })
@@ -872,6 +1016,48 @@ mod tests {
         );
         assert_eq!(prefix_len_from_netmask(Ipv4Addr::new(0, 0, 0, 0)), Some(0));
         assert_eq!(prefix_len_from_netmask(Ipv4Addr::new(255, 0, 255, 0)), None);
+    }
+
+    #[test]
+    fn server_list_parses_host_entries_and_deduplicates() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <AnyConnectProfile>
+              <ServerList>
+                <HostEntry>
+                  <HostName>Office</HostName>
+                  <HostAddress>vpn.example.com</HostAddress>
+                </HostEntry>
+                <HostEntry>
+                  <HostName>Office</HostName>
+                  <HostAddress>vpn.example.com</HostAddress>
+                </HostEntry>
+                <HostEntry>
+                  <HostAddress>vpn2.example.com</HostAddress>
+                </HostEntry>
+                <HostEntry>
+                  <HostName>Missing address</HostName>
+                </HostEntry>
+              </ServerList>
+            </AnyConnectProfile>"#;
+        assert_eq!(
+            parse_server_list(xml),
+            vec![
+                DiscoveredServer {
+                    host_name: "Office".into(),
+                    host_address: "vpn.example.com".into(),
+                },
+                DiscoveredServer {
+                    host_name: "vpn2.example.com".into(),
+                    host_address: "vpn2.example.com".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn server_list_parse_failure_is_not_fatal() {
+        assert!(parse_server_list("not xml").is_empty());
+        assert!(parse_server_list("<AnyConnectProfile/>").is_empty());
     }
 
     #[test]
