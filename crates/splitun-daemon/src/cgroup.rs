@@ -14,6 +14,16 @@ pub const CGROUP_MOUNT_POINT: &str = "/sys/fs/cgroup";
 /// Directory name of the SplitTun cgroup subtree below the cgroup v2 root.
 pub const CGROUP_ROOT_NAME: &str = "splitun";
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup/splitun";
+
+/// Result of attempting to remove a cgroup directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveOutcome {
+    /// The directory no longer exists (or did not exist before).
+    Removed,
+    /// The cgroup is still populated; callers should retry cleanup later.
+    Busy,
+}
+
 pub struct CgroupManager {
     root: PathBuf,
 }
@@ -83,22 +93,23 @@ impl CgroupManager {
     }
 
     /// Remove an empty rule cgroup. A cgroup that still contains processes is
-    /// left in place; the nftables ruleset no longer references it.
-    pub fn remove(&self, name: &str) -> Result<(), String> {
+    /// left in place and reported as [`RemoveOutcome::Busy`] so callers can
+    /// defer and retry cleanup; the nftables ruleset no longer references it.
+    pub fn remove(&self, name: &str) -> Result<RemoveOutcome, String> {
         remove_cgroup_dir(&self.root.join(name))
     }
 }
 
-fn remove_cgroup_dir(path: &Path) -> Result<(), String> {
+fn remove_cgroup_dir(path: &Path) -> Result<RemoveOutcome, String> {
     match fs::remove_dir(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(RemoveOutcome::Removed),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(RemoveOutcome::Removed),
         Err(error) if is_busy(&error) => {
             tracing::info!(
                 cgroup = %path.display(),
                 "leaving cgroup in place because it still contains processes"
             );
-            Ok(())
+            Ok(RemoveOutcome::Busy)
         }
         Err(error) => Err(format!(
             "failed to remove cgroup directory {}: {error}",
@@ -250,10 +261,10 @@ mod tests {
         // Simulate a cgroup that still contains a process.
         let marker = root.join("g1_p10").join("marker");
         fs::write(&marker, "busy").unwrap();
-        manager.remove("g1_p10").unwrap();
+        assert_eq!(manager.remove("g1_p10").unwrap(), RemoveOutcome::Busy);
         assert!(root.join("g1_p10").exists());
         fs::remove_file(&marker).unwrap();
-        manager.remove("g1_p10").unwrap();
+        assert_eq!(manager.remove("g1_p10").unwrap(), RemoveOutcome::Removed);
         assert!(!root.join("g1_p10").exists());
         let _ = fs::remove_dir_all(&root);
     }

@@ -1,13 +1,17 @@
 //! Network session coordinating split-tunnel routing, nftables and DNS.
 //!
-//! All state changes are serialized by one async mutex so rule updates, DNS
-//! answers and tunnel lifecycle steps converge on the same desired IP set.
+//! State mutations are serialized by a write lock and applied to the shared
+//! state through one inner async mutex, so rule updates, DNS answers and
+//! tunnel lifecycle steps converge on the same desired IP set. The write lock
+//! keeps nftables application ordered without holding the inner mutex while
+//! `nft -f` runs, so read paths (such as DNS routing) never wait on nftables.
 //! A session is "armed" before authentication completes: the resolver is
 //! taken over and VPN-rule traffic is dropped (kill switch) until the tunnel
 //! is ready, and again whenever a reconnect attempt is in progress.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,7 +21,7 @@ use splitun_openconnect::TunnelConfig;
 use splitun_protocol::{DnsEntry, DnsStatus, RuleAction};
 use tokio::task::JoinHandle;
 
-use crate::cgroup::{self, CgroupManager};
+use crate::cgroup::{self, CgroupManager, RemoveOutcome};
 use crate::dns::{self, DnsAnswer, DnsRoute};
 use crate::net::{self, AppliedTunnel, Net, NftMatch, NftPlan, NftRule};
 use crate::policy::{self, AppPattern, CompiledMatch, CompiledRule, Policy};
@@ -97,6 +101,9 @@ struct SessionState {
 pub struct NetworkSession {
     net: Net,
     cgroups: CgroupManager,
+    /// Serializes writers and keeps nftables applications in order. Lock
+    /// order is `write_lock` before `inner`; readers take only `inner`.
+    write_lock: tokio::sync::Mutex<()>,
     inner: tokio::sync::Mutex<SessionState>,
     dns_snapshot: std::sync::Mutex<DnsStatus>,
 }
@@ -106,6 +113,7 @@ impl NetworkSession {
         Self {
             net,
             cgroups: CgroupManager::system(),
+            write_lock: tokio::sync::Mutex::new(()),
             dns_snapshot: std::sync::Mutex::new(DnsStatus {
                 taken_over: false,
                 listen_addr: None,
@@ -142,6 +150,7 @@ impl NetworkSession {
     /// local DNS, prepare cgroups and install nftables rules that drop
     /// VPN-rule traffic until the tunnel is ready.
     pub async fn arm(self: &Arc<Self>) -> Result<(), String> {
+        let _write = self.write_lock.lock().await;
         let mut state = self.inner.lock().await;
         if state.armed {
             return Ok(());
@@ -224,12 +233,15 @@ impl NetworkSession {
                 return Err(error);
             }
         };
+        drop(state);
         if let Err(error) = net::apply_nft(&plan).await {
+            let mut state = self.inner.lock().await;
             let failures = rollback_new_cgroups(&self.cgroups, &BTreeMap::new(), &new_dirs);
             record_cgroup_cleanup_failures(&mut state, failures);
             rollback_takeover(&mut state);
             return Err(error);
         }
+        let mut state = self.inner.lock().await;
         state.cgroup_dirs = new_dirs;
         state.rule_ips = desired;
         state.rule_ipv6 = desired_ipv6;
@@ -249,6 +261,7 @@ impl NetworkSession {
     /// Bring up the TUN device and switch the armed session from the kill
     /// switch to the active split-tunnel path.
     pub async fn tunnel_up(self: &Arc<Self>, config: TunnelConfig) -> Result<(), String> {
+        let _write = self.write_lock.lock().await;
         let mut state = self.inner.lock().await;
         if !state.armed || state.tunnel.is_none() {
             return Err("network session is not armed".into());
@@ -288,11 +301,14 @@ impl NetworkSession {
                 return Err(error);
             }
         };
+        drop(state);
         if let Err(error) = net::apply_nft(&plan).await {
+            let mut state = self.inner.lock().await;
             rollback_applied_tunnel(&self.net, &mut state).await;
             mark_degraded(&mut state);
             return Err(error);
         }
+        let mut state = self.inner.lock().await;
         state.rule_ips = desired;
         state.rule_ipv6 = desired_ipv6;
         state.degraded = false;
@@ -321,6 +337,7 @@ impl NetworkSession {
     /// Re-apply the tunnel networking after a reconnect, either driven by
     /// libopenconnect's reconnected callback or by the daemon retry loop.
     pub async fn tunnel_reconnected(self: &Arc<Self>, config: TunnelConfig) -> Result<(), String> {
+        let _write = self.write_lock.lock().await;
         let mut state = self.inner.lock().await;
         if state.tunnel.is_none() || !state.armed {
             return Err("reconnect callback without an active tunnel".into());
@@ -359,24 +376,41 @@ impl NetworkSession {
             Err(error) => {
                 rollback_applied_tunnel(&self.net, &mut state).await;
                 mark_degraded(&mut state);
-                return Err(match apply_kill_switch_plan(&state).await {
-                    Ok(()) => error,
+                let kill_plan = build_kill_switch_plan(&state);
+                drop(state);
+                return Err(match kill_plan {
+                    Ok(plan) => match net::apply_nft(&plan).await {
+                        Ok(()) => error,
+                        Err(kill_error) => {
+                            format!("{error}; failed to reinstall kill-switch rules: {kill_error}")
+                        }
+                    },
                     Err(kill_error) => {
                         format!("{error}; failed to reinstall kill-switch rules: {kill_error}")
                     }
                 });
             }
         };
+        drop(state);
         if let Err(error) = net::apply_nft(&plan).await {
+            let mut state = self.inner.lock().await;
             rollback_applied_tunnel(&self.net, &mut state).await;
             mark_degraded(&mut state);
-            return Err(match apply_kill_switch_plan(&state).await {
-                Ok(()) => error,
+            let kill_plan = build_kill_switch_plan(&state);
+            drop(state);
+            return Err(match kill_plan {
+                Ok(plan) => match net::apply_nft(&plan).await {
+                    Ok(()) => error,
+                    Err(kill_error) => {
+                        format!("{error}; failed to reinstall kill-switch rules: {kill_error}")
+                    }
+                },
                 Err(kill_error) => {
                     format!("{error}; failed to reinstall kill-switch rules: {kill_error}")
                 }
             });
         }
+        let mut state = self.inner.lock().await;
         state.rule_ips = desired;
         state.rule_ipv6 = desired_ipv6;
         state.degraded = false;
@@ -397,6 +431,7 @@ impl NetworkSession {
     /// remove the dead tunnel route and drop all VPN-rule traffic while the
     /// worker retries the connection.
     pub async fn set_degraded(&self) -> Result<(), String> {
+        let _write = self.write_lock.lock().await;
         let mut state = self.inner.lock().await;
         if state.tunnel.is_none() {
             return Ok(());
@@ -414,7 +449,9 @@ impl NetworkSession {
             &bypass,
             true,
         )?;
+        drop(state);
         net::apply_nft(&plan).await?;
+        let mut state = self.inner.lock().await;
         state.nft_installed = true;
         state.rule_ips = desired;
         state.rule_ipv6 = desired_ipv6;
@@ -426,10 +463,11 @@ impl NetworkSession {
 
     /// Replace the compiled rule policy and converge the nftables IP set.
     pub async fn set_rules(self: &Arc<Self>, policy: Policy) -> Result<Vec<String>, String> {
+        let _write = self.write_lock.lock().await;
         let mut state = self.inner.lock().await;
         retry_pending_cgroup_cleanup(&mut state, &self.cgroups);
         let now = Instant::now();
-        let new_cache = prune_cache(&policy, &state.cache, now);
+        let new_cache = prune_cache(&policy, &state.cache, state.transport_host.as_deref(), now);
         let desired = desired_rule_ips(&new_cache, now);
         let desired_ipv6 = desired_rule_ipv6(&new_cache, now);
         let mut cleanup_warnings = Vec::new();
@@ -451,11 +489,14 @@ impl NetworkSession {
                     return Err(with_cleanup_failures(error, failures));
                 }
             };
+            drop(state);
             if let Err(error) = net::apply_nft(&plan).await {
+                let mut state = self.inner.lock().await;
                 let failures = rollback_new_cgroups(&self.cgroups, &old_dirs, &new_dirs);
                 record_cgroup_cleanup_failures(&mut state, failures.clone());
                 return Err(with_cleanup_failures(error, failures));
             }
+            state = self.inner.lock().await;
             state.rule_ips = desired;
             state.rule_ipv6 = desired_ipv6;
             state.nft_installed = true;
@@ -557,6 +598,7 @@ impl NetworkSession {
         if !exe_path.starts_with('/') || exe_path.contains('\0') {
             return Err("executable path must be an absolute path".into());
         }
+        let _write = self.write_lock.lock().await;
         let state = self.inner.lock().await;
         if state.tunnel.is_none() {
             return Err("VPN tunnel is not active".into());
@@ -589,13 +631,32 @@ impl NetworkSession {
         let Some(source) = policy::normalize_domain(source) else {
             return Ok(());
         };
+        let _write = self.write_lock.lock().await;
         let mut state = self.inner.lock().await;
         if state.tunnel.is_none() {
             return Ok(());
         }
         let now = Instant::now();
+        let transport_host = state.transport_host.clone();
         let mut cache = state.cache.clone();
-        apply_dns_answer(&mut cache, &query, &source, action, priority, answer, now);
+        apply_dns_answer(
+            &mut cache,
+            &query,
+            DnsAnswerRoute {
+                source: &source,
+                action,
+                priority,
+                transport_host: transport_host.as_deref(),
+            },
+            answer,
+            now,
+        );
+        // Publish CNAME routing decisions before releasing `inner` so a
+        // concurrent query for a CNAME target cannot fall back to Direct while
+        // `nft -f` is running. Address bindings are committed only after the
+        // nft apply succeeds; on failure this still returns an error and the
+        // caller fails closed for VPN answers.
+        state.cache.associations = cache.associations.clone();
         let desired = desired_rule_ips(&cache, now);
         let desired_ipv6 = desired_rule_ipv6(&cache, now);
         if desired != state.rule_ips || desired_ipv6 != state.rule_ipv6 {
@@ -607,18 +668,23 @@ impl NetworkSession {
                 &bypass_addresses(state.tunnel.as_ref()),
                 state.degraded,
             )?;
+            drop(state);
             net::apply_nft(&plan).await?;
+            let mut state = self.inner.lock().await;
+            state.cache = cache;
             state.rule_ips = desired;
             state.rule_ipv6 = desired_ipv6;
             state.nft_installed = true;
+        } else {
+            state.cache = cache;
         }
-        state.cache = cache;
         Ok(())
     }
 
     /// Tear down everything installed by this session. Idempotent; failed
     /// steps keep their state so a later call can retry them.
     pub async fn shutdown(&self) -> Result<(), String> {
+        let _write = self.write_lock.lock().await;
         let mut state = self.inner.lock().await;
         for task in state.dns_tasks.drain(..) {
             task.abort();
@@ -655,7 +721,10 @@ impl NetworkSession {
                 Err(error) => errors.push(error),
             }
         }
-        if let Err(error) = net::cleanup_nft().await {
+        drop(state);
+        let nft_result = net::cleanup_nft().await;
+        state = self.inner.lock().await;
+        if let Err(error) = nft_result {
             errors.push(error);
         } else {
             state.nft_installed = false;
@@ -668,20 +737,42 @@ impl NetworkSession {
         }
         let cgroup_dirs = std::mem::take(&mut state.cgroup_dirs);
         for (priority, name) in cgroup_dirs {
-            if let Err(error) = self.cgroups.remove(&name) {
-                errors.push(error);
-                state.cgroup_dirs.insert(priority, name);
+            match self.cgroups.remove(&name) {
+                Ok(RemoveOutcome::Removed) => {}
+                Ok(RemoveOutcome::Busy) => {
+                    // A still-populated cgroup cannot be removed without
+                    // blocking shutdown; retry it in the background instead.
+                    state.pending_cgroup_cleanup.insert(name);
+                }
+                Err(error) => {
+                    errors.push(error);
+                    state.cgroup_dirs.insert(priority, name);
+                }
             }
         }
         let pending_cgroup_dirs = std::mem::take(&mut state.pending_cgroup_cleanup);
         for name in pending_cgroup_dirs {
-            if let Err(error) = self.cgroups.remove(&name) {
-                errors.push(error);
-                state.pending_cgroup_cleanup.insert(name);
+            match self.cgroups.remove(&name) {
+                Ok(RemoveOutcome::Removed) => {}
+                Ok(RemoveOutcome::Busy) => {
+                    state.pending_cgroup_cleanup.insert(name);
+                }
+                Err(error) => {
+                    errors.push(error);
+                    state.pending_cgroup_cleanup.insert(name);
+                }
             }
+        }
+        let mut background_cleanup = Vec::new();
+        if errors.is_empty() && !state.pending_cgroup_cleanup.is_empty() {
+            background_cleanup = state.pending_cgroup_cleanup.iter().cloned().collect();
+            state.pending_cgroup_cleanup.clear();
         }
         if state.cgroup_dirs.is_empty() && state.pending_cgroup_cleanup.is_empty() {
             state.cgroup_generation = None;
+        }
+        if !background_cleanup.is_empty() {
+            spawn_cgroup_cleanup_retry(self.cgroups.root().to_path_buf(), background_cleanup);
         }
         if errors.is_empty() {
             Ok(())
@@ -699,6 +790,7 @@ impl NetworkSession {
     }
 
     async fn prune_cache_once(&self) -> Result<(), String> {
+        let _write = self.write_lock.lock().await;
         let mut state = self.inner.lock().await;
         if state.tunnel.is_none() {
             return Ok(());
@@ -720,12 +812,16 @@ impl NetworkSession {
                 &bypass_addresses(state.tunnel.as_ref()),
                 state.degraded,
             )?;
+            drop(state);
             net::apply_nft(&plan).await?;
+            let mut state = self.inner.lock().await;
             state.rule_ips = desired;
             state.rule_ipv6 = desired_ipv6;
             state.nft_installed = true;
+            state.cache = cache;
+        } else {
+            state.cache = cache;
         }
-        state.cache = cache;
         Ok(())
     }
 
@@ -974,20 +1070,19 @@ async fn rollback_applied_tunnel(net: &Net, state: &mut SessionState) {
     }
 }
 
-async fn apply_kill_switch_plan(state: &SessionState) -> Result<(), String> {
+fn build_kill_switch_plan(state: &SessionState) -> Result<NftPlan, String> {
     let now = Instant::now();
     let desired = desired_rule_ips(&state.cache, now);
     let desired_ipv6 = desired_rule_ipv6(&state.cache, now);
     let bypass = bypass_addresses(state.tunnel.as_ref());
-    let plan = build_nft_plan(
+    build_nft_plan(
         &state.policy,
         &desired,
         &desired_ipv6,
         &state.cgroup_dirs,
         &bypass,
         true,
-    )?;
-    net::apply_nft(&plan).await
+    )
 }
 
 fn rollback_takeover(state: &mut SessionState) {
@@ -1005,12 +1100,18 @@ fn rollback_takeover(state: &mut SessionState) {
     state.armed = false;
 }
 
-fn prune_cache(policy: &Policy, cache: &DnsCache, now: Instant) -> DnsCache {
+fn prune_cache(
+    policy: &Policy,
+    cache: &DnsCache,
+    transport_host: Option<&str>,
+    now: Instant,
+) -> DnsCache {
     let mut result = DnsCache::default();
     for (name, association) in &cache.associations {
         if now < association.expires_at
             && source_matches(
                 policy,
+                transport_host,
                 &association.source,
                 association.priority,
                 association.action,
@@ -1026,7 +1127,13 @@ fn prune_cache(policy: &Policy, cache: &DnsCache, now: Instant) -> DnsCache {
         .iter()
         .filter(|binding| {
             now <= binding.expires_at + ADDRESS_GRACE_PERIOD
-                && source_matches(policy, &binding.source, binding.priority, binding.action)
+                && source_matches(
+                    policy,
+                    transport_host,
+                    &binding.source,
+                    binding.priority,
+                    binding.action,
+                )
         })
         .cloned()
         .collect();
@@ -1035,7 +1142,13 @@ fn prune_cache(policy: &Policy, cache: &DnsCache, now: Instant) -> DnsCache {
         .iter()
         .filter(|binding| {
             now <= binding.expires_at + ADDRESS_GRACE_PERIOD
-                && source_matches(policy, &binding.source, binding.priority, binding.action)
+                && source_matches(
+                    policy,
+                    transport_host,
+                    &binding.source,
+                    binding.priority,
+                    binding.action,
+                )
         })
         .cloned()
         .collect();
@@ -1099,12 +1212,18 @@ fn route_decision_or_direct(
     })
 }
 
+/// Routing context for one DNS answer that is being recorded in the cache.
+struct DnsAnswerRoute<'a> {
+    source: &'a str,
+    action: RuleAction,
+    priority: Option<u32>,
+    transport_host: Option<&'a str>,
+}
+
 fn apply_dns_answer(
     cache: &mut DnsCache,
     query: &str,
-    source: &str,
-    action: RuleAction,
-    priority: Option<u32>,
+    route: DnsAnswerRoute<'_>,
     answer: &DnsAnswer,
     now: Instant,
 ) {
@@ -1124,14 +1243,17 @@ fn apply_dns_answer(
             } else {
                 inherited_ttl.min(link.ttl)
             };
-            cache.associations.insert(
-                link.target.clone(),
+            insert_cname_association(
+                cache,
+                &link.target,
                 CnameAssociation {
-                    source: source.to_owned(),
-                    priority,
-                    action,
+                    source: route.source.to_owned(),
+                    priority: route.priority,
+                    action: route.action,
                     expires_at: now + Duration::from_secs(u64::from(ttl)),
                 },
+                route.transport_host,
+                now,
             );
             pending.push((link.target.clone(), ttl));
         }
@@ -1143,18 +1265,18 @@ fn apply_dns_answer(
         let expires_at = now + Duration::from_secs(u64::from(record.ttl));
         if let Some(existing) = cache.addresses.iter_mut().find(|binding| {
             binding.owner == record.owner
-                && binding.source == source
-                && binding.priority == priority
-                && binding.action == action
+                && binding.source == route.source
+                && binding.priority == route.priority
+                && binding.action == route.action
                 && binding.address == record.address
         }) {
             existing.expires_at = expires_at;
         } else {
             cache.addresses.push(AddressBinding {
                 owner: record.owner.clone(),
-                source: source.to_owned(),
-                priority,
-                action,
+                source: route.source.to_owned(),
+                priority: route.priority,
+                action: route.action,
                 address: record.address,
                 expires_at,
             });
@@ -1167,24 +1289,50 @@ fn apply_dns_answer(
         let expires_at = now + Duration::from_secs(u64::from(record.ttl));
         if let Some(existing) = cache.ipv6_addresses.iter_mut().find(|binding| {
             binding.owner == record.owner
-                && binding.source == source
-                && binding.priority == priority
-                && binding.action == action
+                && binding.source == route.source
+                && binding.priority == route.priority
+                && binding.action == route.action
                 && binding.address == record.address
         }) {
             existing.expires_at = expires_at;
         } else {
             cache.ipv6_addresses.push(Ipv6Binding {
                 owner: record.owner.clone(),
-                source: source.to_owned(),
-                priority,
-                action,
+                source: route.source.to_owned(),
+                priority: route.priority,
+                action: route.action,
                 address: record.address,
                 expires_at,
             });
         }
     }
     enforce_cache_bounds(cache);
+}
+
+/// Whether an association is stricter than the default Direct path and must
+/// not be replaced by a Direct CNAME answer from another source.
+fn association_is_protected(association: &CnameAssociation, transport_host: Option<&str>) -> bool {
+    association.action == RuleAction::Vpn
+        || transport_host.is_some_and(|host| host == association.source)
+}
+
+fn insert_cname_association(
+    cache: &mut DnsCache,
+    target: &str,
+    association: CnameAssociation,
+    transport_host: Option<&str>,
+    now: Instant,
+) {
+    if let Some(existing) = cache.associations.get(target)
+        && now < existing.expires_at
+        && association_is_protected(existing, transport_host)
+        && association.action != RuleAction::Vpn
+    {
+        // An unexpired VPN or transport host association is stricter than a
+        // Direct association; never let a direct CNAME downgrade the target.
+        return;
+    }
+    cache.associations.insert(target.to_owned(), association);
 }
 
 fn enforce_cache_bounds(cache: &mut DnsCache) {
@@ -1227,10 +1375,19 @@ fn enforce_cache_bounds(cache: &mut DnsCache) {
 
 fn source_matches(
     policy: &Policy,
+    transport_host: Option<&str>,
     source: &str,
     priority: Option<u32>,
     action: RuleAction,
 ) -> bool {
+    if action == RuleAction::Direct
+        && priority.is_none()
+        && transport_host.is_some_and(|host| host == source)
+    {
+        // Transport hostnames bypass VPN rules by design, so their CNAME
+        // aliases stay Direct even when a rule matches the transport host.
+        return true;
+    }
     match policy.match_domain(source) {
         Some((current_priority, current_action)) => {
             Some(current_priority) == priority && current_action == action
@@ -1375,7 +1532,7 @@ fn ensure_cgroups(
         }
         if let Err(error) = cgroups.create_rule_cgroup(&name) {
             for name in &created {
-                if let Err(remove_error) = cgroups.remove(name) {
+                if let Err(remove_error) = remove_cgroup_for_cleanup(cgroups, name) {
                     tracing::warn!(
                         cgroup = %name,
                         "failed to roll back cgroup after error: {remove_error}"
@@ -1422,7 +1579,7 @@ fn rollback_new_cgroups(
         if old_dirs.values().any(|existing| existing == name) {
             continue;
         }
-        if let Err(error) = cgroups.remove(name) {
+        if let Err(error) = remove_cgroup_for_cleanup(cgroups, name) {
             tracing::warn!(cgroup = %name, "failed to roll back cgroup: {error}");
             failures.push(name.clone());
         }
@@ -1440,12 +1597,20 @@ fn remove_unused_cgroups(
         if new_dirs.values().any(|existing| existing == name) {
             continue;
         }
-        if let Err(error) = cgroups.remove(name) {
+        if let Err(error) = remove_cgroup_for_cleanup(cgroups, name) {
             tracing::warn!(cgroup = %name, "failed to remove unused cgroup: {error}");
             failures.push(name.clone());
         }
     }
     failures
+}
+
+fn remove_cgroup_for_cleanup(cgroups: &CgroupManager, name: &str) -> Result<(), String> {
+    match cgroups.remove(name) {
+        Ok(RemoveOutcome::Removed) => Ok(()),
+        Ok(RemoveOutcome::Busy) => Err("cgroup still contains processes".into()),
+        Err(error) => Err(error),
+    }
 }
 
 fn record_cgroup_cleanup_failures(state: &mut SessionState, failures: Vec<String>) {
@@ -1468,11 +1633,44 @@ fn with_cleanup_failures(message: String, failures: Vec<String>) -> String {
 fn retry_pending_cgroup_cleanup(state: &mut SessionState, cgroups: &CgroupManager) {
     let pending = std::mem::take(&mut state.pending_cgroup_cleanup);
     for name in pending {
-        if let Err(error) = cgroups.remove(&name) {
+        if let Err(error) = remove_cgroup_for_cleanup(cgroups, &name) {
             tracing::warn!(cgroup = %name, "failed to clean up cgroup; will retry: {error}");
             state.pending_cgroup_cleanup.insert(name);
         }
     }
+}
+
+/// Retry removing busy cgroups without delaying daemon shutdown. The task is
+/// detached; names carry a per-session generation so it cannot race a later
+/// session reusing a different generation.
+fn spawn_cgroup_cleanup_retry(root: PathBuf, names: Vec<String>) {
+    tokio::spawn(async move {
+        let cgroups = CgroupManager::with_root(root);
+        let mut remaining = names;
+        let mut delay = Duration::from_millis(250);
+        loop {
+            let mut still_busy = Vec::new();
+            for name in remaining {
+                match cgroups.remove(&name) {
+                    Ok(RemoveOutcome::Removed) => {}
+                    Ok(RemoveOutcome::Busy) => still_busy.push(name),
+                    Err(error) => {
+                        tracing::warn!(
+                            cgroup = %name,
+                            "failed to clean up cgroup; will retry: {error}"
+                        );
+                        still_busy.push(name);
+                    }
+                }
+            }
+            if still_busy.is_empty() {
+                break;
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(30));
+            remaining = still_busy;
+        }
+    });
 }
 
 fn new_cgroup_generation() -> String {
@@ -1536,6 +1734,19 @@ mod tests {
         }
     }
 
+    fn answer_route<'a>(
+        source: &'a str,
+        action: RuleAction,
+        priority: Option<u32>,
+    ) -> DnsAnswerRoute<'a> {
+        DnsAnswerRoute {
+            source,
+            action,
+            priority,
+            transport_host: None,
+        }
+    }
+
     #[test]
     fn desired_rule_ip_sets_are_grouped_by_binding_priority() {
         let now = Instant::now();
@@ -1574,9 +1785,7 @@ mod tests {
         apply_dns_answer(
             &mut cache,
             "www.example.com",
-            "www.example.com",
-            RuleAction::Vpn,
-            Some(10),
+            answer_route("www.example.com", RuleAction::Vpn, Some(10)),
             &answer_with(
                 vec![link("www.example.com", "cdn.other.test", 60)],
                 vec![a_record("cdn.other.test", Ipv4Addr::new(192, 0, 2, 7), 30)],
@@ -1607,9 +1816,7 @@ mod tests {
         apply_dns_answer(
             &mut cache,
             "www.example.com",
-            "www.example.com",
-            RuleAction::Vpn,
-            Some(10),
+            answer_route("www.example.com", RuleAction::Vpn, Some(10)),
             &answer_with(
                 Vec::new(),
                 vec![a_record("www.example.com", Ipv4Addr::new(192, 0, 2, 1), 10)],
@@ -1636,9 +1843,7 @@ mod tests {
         apply_dns_answer(
             &mut cache,
             "www.example.com",
-            "www.example.com",
-            RuleAction::Vpn,
-            Some(10),
+            answer_route("www.example.com", RuleAction::Vpn, Some(10)),
             &answer_with(
                 Vec::new(),
                 vec![a_record("www.example.com", Ipv4Addr::new(192, 0, 2, 1), 60)],
@@ -1648,9 +1853,7 @@ mod tests {
         apply_dns_answer(
             &mut cache,
             "www.example.com",
-            "www.example.com",
-            RuleAction::Vpn,
-            Some(10),
+            answer_route("www.example.com", RuleAction::Vpn, Some(10)),
             &DnsAnswer::default(),
             now + Duration::from_secs(5),
         );
@@ -1676,9 +1879,7 @@ mod tests {
         apply_dns_answer(
             &mut cache,
             "svc.example.com",
-            "svc.example.com",
-            RuleAction::Vpn,
-            Some(20),
+            answer_route("svc.example.com", RuleAction::Vpn, Some(20)),
             &answer,
             now,
         );
@@ -1703,21 +1904,19 @@ mod tests {
         apply_dns_answer(
             &mut cache,
             "www.example.com",
-            "www.example.com",
-            RuleAction::Vpn,
-            Some(10),
+            answer_route("www.example.com", RuleAction::Vpn, Some(10)),
             &answer_with(
                 vec![link("www.example.com", "cdn.other.test", 60)],
                 vec![a_record("www.example.com", Ipv4Addr::new(192, 0, 2, 1), 60)],
             ),
             now,
         );
-        let kept = prune_cache(&old, &cache, now);
+        let kept = prune_cache(&old, &cache, None, now);
         assert_eq!(kept.addresses.len(), 1);
         assert!(kept.associations.contains_key("cdn.other.test"));
 
         let new = policy(RuleAction::Direct);
-        let pruned = prune_cache(&new, &cache, now);
+        let pruned = prune_cache(&new, &cache, None, now);
         assert!(pruned.addresses.is_empty());
         assert!(pruned.associations.is_empty());
         assert!(desired_rule_ips(&pruned, now).is_empty());
@@ -1852,9 +2051,7 @@ mod tests {
         apply_dns_answer(
             &mut cache,
             "evil.example",
-            "evil.example",
-            RuleAction::Direct,
-            None,
+            answer_route("evil.example", RuleAction::Direct, None),
             &answer_with(
                 vec![link("evil.example", "www.example.com", 60)],
                 Vec::new(),
@@ -1868,6 +2065,94 @@ mod tests {
     }
 
     #[test]
+    fn direct_cname_cannot_downgrade_an_inherited_vpn_association() {
+        let now = Instant::now();
+        let policy = policy(RuleAction::Vpn);
+        let mut cache = DnsCache::default();
+        // A VPN-rule domain establishes the CNAME target association.
+        apply_dns_answer(
+            &mut cache,
+            "www.example.com",
+            answer_route("www.example.com", RuleAction::Vpn, Some(10)),
+            &answer_with(
+                vec![link("www.example.com", "cdn.other.test", 60)],
+                Vec::new(),
+            ),
+            now,
+        );
+        // A direct answer for an attacker-controlled name must not replace it.
+        apply_dns_answer(
+            &mut cache,
+            "evil.direct",
+            answer_route("evil.direct", RuleAction::Direct, None),
+            &answer_with(vec![link("evil.direct", "cdn.other.test", 300)], Vec::new()),
+            now + Duration::from_secs(1),
+        );
+        let checked_at = now + Duration::from_secs(1);
+        let (source, priority, action, track) =
+            route_decision(&policy, &cache, None, "cdn.other.test", checked_at).unwrap();
+        assert_eq!(source, "www.example.com");
+        assert_eq!(priority, Some(10));
+        assert_eq!(action, RuleAction::Vpn);
+        assert!(track);
+        let kept = prune_cache(&policy, &cache, None, checked_at);
+        assert!(kept.associations.contains_key("cdn.other.test"));
+    }
+
+    #[test]
+    fn transport_cname_association_is_not_downgraded_or_pruned() {
+        let now = Instant::now();
+        let policy = policy(RuleAction::Vpn);
+        let transport_host = Some("vpn.example.com");
+        let mut cache = DnsCache::default();
+        apply_dns_answer(
+            &mut cache,
+            "vpn.example.com",
+            DnsAnswerRoute {
+                source: "vpn.example.com",
+                action: RuleAction::Direct,
+                priority: None,
+                transport_host,
+            },
+            &answer_with(
+                vec![link("vpn.example.com", "transport.other.test", 60)],
+                Vec::new(),
+            ),
+            now,
+        );
+        apply_dns_answer(
+            &mut cache,
+            "evil.direct",
+            DnsAnswerRoute {
+                source: "evil.direct",
+                action: RuleAction::Direct,
+                priority: None,
+                transport_host,
+            },
+            &answer_with(
+                vec![link("evil.direct", "transport.other.test", 300)],
+                Vec::new(),
+            ),
+            now + Duration::from_secs(1),
+        );
+        let checked_at = now + Duration::from_secs(1);
+        let (source, priority, action, track) = route_decision(
+            &policy,
+            &cache,
+            transport_host,
+            "transport.other.test",
+            checked_at,
+        )
+        .unwrap();
+        assert_eq!(source, "vpn.example.com");
+        assert_eq!(priority, None);
+        assert_eq!(action, RuleAction::Direct);
+        assert!(track);
+        let kept = prune_cache(&policy, &cache, transport_host, checked_at);
+        assert!(kept.associations.contains_key("transport.other.test"));
+    }
+
+    #[test]
     fn non_hostname_dns_queries_are_forwarded_directly() {
         let now = Instant::now();
         let policy = policy(RuleAction::Vpn);
@@ -1878,6 +2163,68 @@ mod tests {
         assert_eq!(action, RuleAction::Direct);
         assert!(!track);
         assert!(route_decision(&policy, &cache, None, "_sip._tcp.example.com", now).is_none());
+    }
+
+    #[tokio::test]
+    async fn dns_route_is_not_blocked_by_the_apply_lock() {
+        let net = Net::new(tokio::runtime::Handle::current()).unwrap();
+        let session = NetworkSession::new(net, policy(RuleAction::Vpn), None);
+        {
+            let mut state = session.inner.lock().await;
+            state.tunnel = Some(TunnelState {
+                vpn_dns: vec!["10.0.0.1".parse().unwrap()],
+                direct_dns: vec!["192.0.2.53".parse().unwrap()],
+                server_ip: None,
+                transport_addrs: Vec::new(),
+            });
+        }
+        let _apply = session.write_lock.lock().await;
+        let route =
+            tokio::time::timeout(Duration::from_secs(1), session.dns_route("www.example.com"))
+                .await
+                .expect("dns_route waited for the apply lock")
+                .expect("route");
+        assert_eq!(route.action, RuleAction::Vpn);
+    }
+
+    #[tokio::test]
+    async fn dns_learning_waits_for_the_apply_lock() {
+        let net = Net::new(tokio::runtime::Handle::current()).unwrap();
+        let session = Arc::new(NetworkSession::new(net, policy(RuleAction::Vpn), None));
+        {
+            let mut state = session.inner.lock().await;
+            state.tunnel = Some(TunnelState {
+                vpn_dns: vec!["10.0.0.1".parse().unwrap()],
+                direct_dns: vec!["192.0.2.53".parse().unwrap()],
+                server_ip: None,
+                transport_addrs: Vec::new(),
+            });
+        }
+        let apply = session.write_lock.lock().await;
+        let worker = Arc::clone(&session);
+        let mut task = tokio::spawn(async move {
+            let answer = DnsAnswer::default();
+            worker
+                .record_dns_answer(
+                    "www.example.com",
+                    RuleAction::Vpn,
+                    Some(10),
+                    "www.example.com",
+                    &answer,
+                )
+                .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut task)
+                .await
+                .is_err()
+        );
+        drop(apply);
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("record timed out")
+            .expect("task panicked");
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[tokio::test]
