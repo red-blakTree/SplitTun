@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
+    connectProfile,
+    disconnect,
     getDns,
     getLogs,
     getProfiles,
@@ -33,6 +35,12 @@
   let refreshing = $state(false);
   let errors = $state<SectionErrors>(emptyErrors());
   let connectionError = $state<string | null>(null);
+  let actionError = $state<string | null>(null);
+  let actionNotice = $state<string | null>(null);
+  let connectProfileId = $state('');
+  let connectPassword = $state('');
+  let connectBusy = $state(false);
+  let disconnectBusy = $state(false);
 
   const connection = $derived(connectionStore.connection);
   const connState = $derived<ConnectionState | null>(connectionStore.state);
@@ -46,6 +54,12 @@
     }
     return profileList.find((item) => item.id === profileId) ?? null;
   });
+  const selectedProfile = $derived(
+    profileList.find((item) => item.id === connectProfileId) ?? null,
+  );
+  const canUseSavedPassword = $derived(
+    Boolean(selectedProfile?.remember_password && selectedProfile?.has_saved_password),
+  );
   const isFirstRun = $derived(loaded && !errors.profiles && profileList.length === 0);
   const recentLogs = $derived([...logEntries].reverse());
   const enabledRules = $derived(ruleList.filter((rule) => rule.enabled).length);
@@ -78,6 +92,13 @@
     }
     if (profilesResult.status === 'fulfilled') {
       profileList = profilesResult.value.profiles;
+      const activeId = connectionStore.connection?.profile_id;
+      if (!profileList.some((profile) => profile.id === connectProfileId)) {
+        connectProfileId =
+          activeId && profileList.some((profile) => profile.id === activeId)
+            ? activeId
+            : (profileList[0]?.id ?? '');
+      }
     } else {
       errors.profiles = friendlyErrorMessage(profilesResult.reason);
     }
@@ -105,6 +126,72 @@
   onMount(() => {
     void load();
   });
+
+  function isDisconnectCancellation(err: unknown): boolean {
+    const message = err instanceof Error ? err.message : String(err);
+    return /connection cancelled by disconnect request/i.test(message);
+  }
+
+  async function submitConnect(event: SubmitEvent) {
+    event.preventDefault();
+    if (connectBusy || disconnectBusy || !selectedProfile || connState !== 'idle') {
+      return;
+    }
+    const password = connectPassword;
+    if (!password && !canUseSavedPassword) {
+      actionError = '请输入该 profile 的 VPN 密码，或先在 VPN 配置页保存密码。';
+      return;
+    }
+    actionError = null;
+    actionNotice = null;
+    connectBusy = true;
+    const profileName = selectedProfile.name;
+    try {
+      await connectProfile(selectedProfile.id, password || undefined);
+      actionNotice = `已连接：${profileName}`;
+      connectPassword = '';
+    } catch (err) {
+      if (isDisconnectCancellation(err)) {
+        actionNotice = '连接已取消。';
+      } else {
+        actionError = friendlyErrorMessage(err);
+      }
+    } finally {
+      connectBusy = false;
+      try {
+        await connectionStore.refresh();
+      } catch (err) {
+        connectionError = friendlyErrorMessage(err);
+      }
+    }
+  }
+
+  async function handleDisconnect() {
+    if (
+      disconnectBusy ||
+      connState === null ||
+      connState === 'idle' ||
+      connState === 'disconnecting'
+    ) {
+      return;
+    }
+    actionError = null;
+    actionNotice = null;
+    disconnectBusy = true;
+    try {
+      await disconnect();
+      actionNotice = '已断开连接。';
+    } catch (err) {
+      actionError = friendlyErrorMessage(err);
+    } finally {
+      disconnectBusy = false;
+      try {
+        await connectionStore.refresh();
+      } catch (err) {
+        connectionError = friendlyErrorMessage(err);
+      }
+    }
+  }
 
   function heroTitle(current: ConnectionState | null): string {
     switch (current) {
@@ -171,6 +258,19 @@
     </div>
   </header>
 
+  {#if actionError}
+    <div class="banner banner-error" role="alert">
+      <span class="banner-icon"><Icon name="alert" size={16} /></span>
+      <span class="banner-text">{actionError}</span>
+    </div>
+  {/if}
+  {#if actionNotice}
+    <div class="banner banner-success" role="status">
+      <span class="banner-icon"><Icon name="check" size={16} /></span>
+      <span class="banner-text">{actionNotice}</span>
+    </div>
+  {/if}
+
   {#if !loaded}
     <div class="card">
       <div class="loading-block" role="status">
@@ -211,12 +311,88 @@
                 {/if}
               </p>
             {:else if connState === 'idle'}
-              <p class="hero-meta muted">没有活动连接。前往“VPN 配置”选择 profile 并连接。</p>
+              <p class="hero-meta muted">没有活动连接。选择下方 profile 即可启动连接。</p>
             {/if}
             {#if connState === 'idle'}
+              {#if profileList.length === 0}
+                <div class="hero-cta">
+                  <a class="btn btn-primary btn-sm" href="#/vpn">创建 VPN 配置</a>
+                  <a class="btn btn-sm" href="#/rules">配置分流规则</a>
+                </div>
+              {:else}
+                <form class="overview-connect" onsubmit={submitConnect}>
+                  <label class="overview-connect-field">
+                    <span class="overview-connect-label">Profile</span>
+                    <select
+                      class="input"
+                      bind:value={connectProfileId}
+                      aria-label="选择 VPN profile"
+                      disabled={connectBusy}
+                      onchange={() => {
+                        connectPassword = '';
+                        actionError = null;
+                      }}
+                    >
+                      {#each profileList as profile (profile.id)}
+                        <option value={profile.id}>{profile.name} ({profile.id})</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <label class="overview-connect-field">
+                    <span class="overview-connect-label">VPN 密码</span>
+                    <input
+                      class="input"
+                      type="password"
+                      bind:value={connectPassword}
+                      placeholder={canUseSavedPassword
+                        ? '留空使用已保存的密码'
+                        : '输入本次连接密码'}
+                      autocomplete="off"
+                      disabled={connectBusy}
+                    />
+                  </label>
+                  <button
+                    class="btn btn-primary btn-sm"
+                    type="submit"
+                    disabled={connectBusy || disconnectBusy || !selectedProfile}
+                  >
+                    {#if connectBusy}
+                      <span class="spinner spinner-sm"></span>
+                      连接中…
+                    {:else}
+                      <Icon name="power" size={14} />
+                      连接
+                    {/if}
+                  </button>
+                </form>
+                <p class="muted small overview-connect-hint">
+                  {#if canUseSavedPassword}
+                    该 profile 已保存密码，留空即可使用；输入密码则仅本次使用。
+                  {:else}
+                    该 profile 未保存密码，请输入本次连接密码。
+                  {/if}
+                </p>
+                <div class="hero-cta">
+                  <a class="btn btn-sm" href="#/vpn">管理 VPN 配置</a>
+                  <a class="btn btn-sm" href="#/rules">配置分流规则</a>
+                </div>
+              {/if}
+            {:else if connState !== null}
               <div class="hero-cta">
-                <a class="btn btn-primary btn-sm" href="#/vpn">前往 VPN 配置</a>
-                <a class="btn btn-sm" href="#/rules">配置分流规则</a>
+                <button
+                  class="btn btn-danger btn-sm"
+                  type="button"
+                  onclick={() => void handleDisconnect()}
+                  disabled={disconnectBusy || connState === 'disconnecting'}
+                >
+                  {#if disconnectBusy}
+                    <span class="spinner spinner-sm"></span>
+                    处理中…
+                  {:else}
+                    <Icon name="power" size={14} />
+                    {connState === 'connecting' ? '取消连接' : '断开连接'}
+                  {/if}
+                </button>
               </div>
             {/if}
             {#if errors.profiles && connection?.profile_id}
@@ -287,7 +463,7 @@
             <span class="step-index" aria-hidden="true">4</span>
             <div class="step-copy">
               <strong>连接 VPN</strong>
-              <span class="muted small">在 VPN 配置页选择 profile 并输入密码连接；连接状态会实时更新。</span>
+              <span class="muted small">在概览或 VPN 配置页选择 profile 并输入密码连接；连接状态会实时更新。</span>
             </div>
             <a class="btn btn-primary btn-sm" href="#/vpn">去连接</a>
           </li>
@@ -534,6 +710,39 @@
     flex-wrap: wrap;
     gap: 8px;
     margin-top: 10px;
+  }
+
+  .overview-connect {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+  }
+
+  .overview-connect-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+
+  .overview-connect-label {
+    color: var(--text-muted);
+    font-size: 11.5px;
+    font-weight: 550;
+  }
+
+  .overview-connect-field .input {
+    min-height: 34px;
+    padding: 6px 10px;
+    font-size: 13px;
+  }
+
+  .overview-connect-hint {
+    margin-top: 6px;
+    line-height: 1.5;
   }
 
   .first-run-steps {

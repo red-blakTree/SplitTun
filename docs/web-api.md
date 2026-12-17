@@ -191,7 +191,7 @@ priority 排序显示，并提供上移/下移（交换相邻 priority）。
 （字体、CDN、图标库）。需要以下页面（侧边导航切换，响应式，支持
 `prefers-color-scheme` 深浅色）：
 
-1. 概览：连接状态、当前 profile、规则数量、DNS 接管/缓存摘要、最近日志。
+1. 概览：启动连接/断开连接（选择 profile 并输入可选密码）、连接状态、当前 profile、规则数量、DNS 接管/缓存摘要、最近日志。
 2. VPN 配置：profile 列表与新建/编辑/删除；`remember_password` 开关与
    密码输入（密码只提交给 API，不写入 localStorage）；绝对 300 秒倒计时；
    自动获取的服务器列表与一键新建 profile；连接/断开按钮。
