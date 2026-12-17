@@ -51,6 +51,12 @@ SplitTun 是面向 Linux 的 OpenConnect（AnyConnect 兼容）客户端。它�
 
 ## 安装
 
+`splitun-launch` 与 `splitun-web` 通过 `splitun` 组访问控制 socket（`/run/splitun` 目录为 `0750 root:splitun`，socket 为 `0660 root:splitun`）。安装后需将使用这些命令的用户加入该组并重新登录：
+
+```bash
+sudo usermod -aG splitun "$USER"
+```
+
 ### GitHub Actions 构建的 RPM
 
 [`.github/workflows/rpm.yml`](.github/workflows/rpm.yml) 在 GitHub Actions 的 Ubuntu runner 上构建 RPM：
@@ -243,6 +249,7 @@ docs/                        design outline 与 Web API 契约
 - **应用规则不生效**：确认使用 `splitun-launch` 启动，且 `/sys/fs/cgroup` 为 cgroup v2、`/sys/fs/cgroup/splitun` 可写；可用 `cat /proc/<pid>/cgroup` 检查进程所属 cgroup。
 - **一直显示“断开中”**：说明网络/DNS 清理仍在后台重试；在“设置”查看清理错误与 `cleanup_pending`，确认 daemon 有 nft/路由/解析器权限。daemon 会持续重试直到收敛。
 - **Web 无法连接 daemon**：确认 `splitun.socket` 已启用、当前用户属于 `splitun` 组，或手动模式下 daemon 以 `--stay-alive` 运行。
+- **`splitun-launch` 报 `failed to connect to control socket ...: Permission denied`**：当前用户不属于 `splitun` 组（socket 为 `0660 root:splitun`）；执行 `sudo usermod -aG splitun "$USER"` 后重新登录。
 - **忘记 Vault 主密码**：Web 设置页有说明；只能删除 `/var/lib/splitun/vault.json`，已保存的 VPN 密码会一并丢失，profile 与规则保留。
 - **需要查看 daemon 的完整日志**：Web 日志页、`journalctl -u splitun.service`，或 `/var/lib/splitun/daemon.jsonl`。
 
