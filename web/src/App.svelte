@@ -111,13 +111,6 @@
     bootError = null;
     loginError = null;
     try {
-      vaultInitialized = (await getAuthStatus()).initialized;
-    } catch (error) {
-      bootError = friendlyErrorMessage(error);
-      phase = 'error';
-      return;
-    }
-    try {
       await connectionStore.refresh();
       const system = connectionStore.system;
       if (system) {
@@ -126,6 +119,15 @@
       phase = 'ready';
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
+        // A live session check does not need the public auth-status endpoint;
+        // only the login screen needs to know whether a password exists yet.
+        try {
+          vaultInitialized = (await getAuthStatus()).initialized;
+        } catch (statusError) {
+          bootError = friendlyErrorMessage(statusError);
+          phase = 'error';
+          return;
+        }
         phase = 'login';
       } else {
         bootError = friendlyErrorMessage(error);

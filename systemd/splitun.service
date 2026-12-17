@@ -1,5 +1,8 @@
 [Unit]
 Description=SplitTun VPN daemon
+# The daemon exits after serving idle requests and is started again by socket
+# activation; rapid page loads must not trip systemd's default start limit.
+StartLimitIntervalSec=0
 Requires=splitun.socket
 After=splitun.socket network-online.target
 Wants=network-online.target
