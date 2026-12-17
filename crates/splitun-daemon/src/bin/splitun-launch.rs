@@ -27,8 +27,11 @@ Ask the running SplitTun daemon to classify COMMAND by its app rules, then
 replace this process with COMMAND so the process and its children inherit the
 selected cgroup. Without a running daemon or a matching app rule the command
 runs directly. With the default control socket, a missing or refused socket means no
-VPN session and the command runs directly. An explicitly given --socket must be
-available; otherwise the launcher fails without executing COMMAND.";
+VPN session and the command runs directly; any other connection error (such as
+permission denied) fails without executing COMMAND. An explicitly given
+--socket must be available; otherwise the launcher fails without executing
+COMMAND. COMMAND is classified like execvp: shebang scripts by their first
+interpreter, ELF binaries as themselves, and other executables through /bin/sh.";
 
 struct LaunchArgs {
     socket: PathBuf,
@@ -61,12 +64,28 @@ fn run() -> Result<(), String> {
         ParsedArgs::Launch(args) => args,
     };
     let executable = resolve_executable(&args.command)?;
-    let proc_exe = proc_exe_path(&executable)?;
-    join_app(&args.socket, &proc_exe, !args.socket_explicit)?;
+    let cwd = env::current_dir()
+        .map_err(|error| format!("cannot determine current directory: {error}"))?;
+    let target = classify_executable(&executable, &cwd)?;
+    join_app(&args.socket, &target.proc_exe, !args.socket_explicit)?;
 
-    let mut command = Command::new(&executable);
-    command.arg0(&args.command);
-    command.args(&args.args);
+    let mut command = match target.kind {
+        ExecKind::Direct => {
+            let mut command = Command::new(&executable);
+            command.arg0(&args.command);
+            command.args(&args.args);
+            command
+        }
+        ExecKind::ShellFallback => {
+            // Match execvp: execve returns ENOEXEC for a file that is neither
+            // a shebang script nor a native binary, so run it through
+            // /bin/sh with the file path as the script argument.
+            let mut command = Command::new("/bin/sh");
+            command.arg(&executable);
+            command.args(&args.args);
+            command
+        }
+    };
     let error = command.exec();
     Err(format!(
         "failed to execute {}: {error}",
@@ -116,7 +135,7 @@ fn parse_args() -> Result<ParsedArgs, String> {
 
 /// Resolve the command to a canonical absolute executable path (symlinks
 /// followed). Scripts are mapped to their shebang interpreter later by
-/// `proc_exe_path`.
+/// `classify_executable`.
 fn resolve_executable(command: &OsStr) -> Result<PathBuf, String> {
     if command.as_bytes().contains(&b'/') {
         let path = PathBuf::from(command);
@@ -149,38 +168,141 @@ fn resolve_executable(command: &OsStr) -> Result<PathBuf, String> {
     ))
 }
 
-/// Path `/proc/<pid>/exe` reports after exec: scripts run through their
-/// shebang interpreter. Linux limits the shebang line to its 256-byte buffer.
-fn proc_exe_path(executable: &Path) -> Result<PathBuf, String> {
-    let mut file = match fs::File::open(executable) {
-        Ok(file) => file,
-        Err(_) => return Ok(executable.to_path_buf()),
-    };
-    let mut head = [0u8; 256];
-    let read = match file.read(&mut head) {
-        Ok(read) => read,
-        Err(_) => return Ok(executable.to_path_buf()),
-    };
-    if read >= 2 && &head[..2] == b"#!" {
-        let rest = &head[2..read];
-        let line_end = rest
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .unwrap_or(rest.len());
-        let line = String::from_utf8_lossy(&rest[..line_end]);
-        if let Some(interpreter) = line.split_whitespace().next()
-            && Path::new(interpreter).is_absolute()
-        {
-            let interpreter = Path::new(interpreter);
-            return fs::canonicalize(interpreter).map_err(|error| {
-                format!(
-                    "cannot resolve script interpreter {}: {error}",
-                    interpreter.display()
-                )
+const SHEBANG_LIMIT: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecKind {
+    /// The kernel executes the file itself (ELF, or a shebang script).
+    Direct,
+    /// execve would return ENOEXEC, so execvp runs the file through /bin/sh.
+    ShellFallback,
+}
+
+#[derive(Debug)]
+struct ExecTarget {
+    /// Path `/proc/<pid>/exe` reports after exec.
+    proc_exe: PathBuf,
+    kind: ExecKind,
+}
+
+/// Classify an executable the way the kernel and execvp execute it:
+/// - a shebang script runs through its first interpreter; relative
+///   interpreter paths are resolved against the launcher's cwd;
+/// - an ELF file is reported as itself;
+/// - any other executable fails execve with ENOEXEC, so execvp runs it
+///   through `/bin/sh` (the launcher mirrors that fallback when executing).
+///
+/// An executable whose header cannot be read is assumed to be a native binary
+/// (a script needs read permission for its interpreter anyway). Linux limits
+/// the shebang header to its 256-byte buffer, whose last byte is reserved for
+/// the terminator; an interpreter name truncated at that boundary is rejected
+/// instead of being guessed.
+fn classify_executable(executable: &Path, cwd: &Path) -> Result<ExecTarget, String> {
+    let metadata = match fs::metadata(executable) {
+        Ok(metadata) => metadata,
+        Err(_) => {
+            return Ok(ExecTarget {
+                proc_exe: executable.to_path_buf(),
+                kind: ExecKind::Direct,
             });
         }
+    };
+    if !metadata.is_file() {
+        return Err(format!("not a regular file: {}", executable.display()));
     }
-    Ok(executable.to_path_buf())
+    let mut file = match fs::File::open(executable) {
+        Ok(file) => file,
+        Err(_) => {
+            return Ok(ExecTarget {
+                proc_exe: executable.to_path_buf(),
+                kind: ExecKind::Direct,
+            });
+        }
+    };
+    let mut head = [0u8; SHEBANG_LIMIT];
+    let read = match file.read(&mut head) {
+        Ok(read) => read,
+        Err(_) => {
+            return Ok(ExecTarget {
+                proc_exe: executable.to_path_buf(),
+                kind: ExecKind::Direct,
+            });
+        }
+    };
+    let head = &head[..read];
+    if head.starts_with(b"#!") {
+        return classify_shebang(executable, head, cwd);
+    }
+    if head.starts_with(b"\x7fELF") {
+        return Ok(ExecTarget {
+            proc_exe: executable.to_path_buf(),
+            kind: ExecKind::Direct,
+        });
+    }
+    Ok(ExecTarget {
+        proc_exe: shell_interpreter()?,
+        kind: ExecKind::ShellFallback,
+    })
+}
+
+fn classify_shebang(executable: &Path, head: &[u8], cwd: &Path) -> Result<ExecTarget, String> {
+    // Linux reads the header into a 256-byte buffer and overwrites its last
+    // byte with NUL, so bytes past that point never participate in parsing.
+    let truncated = head.len() == SHEBANG_LIMIT;
+    let parse = if truncated {
+        &head[..SHEBANG_LIMIT - 1]
+    } else {
+        head
+    };
+    let rest = &parse[2..];
+    let line_end = rest
+        .iter()
+        .position(|byte| *byte == b'\n' || *byte == 0)
+        .unwrap_or(rest.len());
+    let line = &rest[..line_end];
+    let trimmed = line
+        .iter()
+        .position(|byte| *byte != b' ' && *byte != b'\t')
+        .map(|start| &line[start..])
+        .unwrap_or(&[]);
+    let name_end = trimmed
+        .iter()
+        .position(|byte| *byte == b' ' || *byte == b'\t')
+        .unwrap_or(trimmed.len());
+    if name_end == 0 {
+        // No interpreter name: the kernel returns ENOEXEC, which makes execvp
+        // fall back to /bin/sh.
+        return Ok(ExecTarget {
+            proc_exe: shell_interpreter()?,
+            kind: ExecKind::ShellFallback,
+        });
+    }
+    if truncated && line_end == rest.len() && name_end == trimmed.len() {
+        return Err(format!(
+            "shebang interpreter name in {} is truncated at {SHEBANG_LIMIT} bytes",
+            executable.display()
+        ));
+    }
+    let interpreter = PathBuf::from(OsStr::from_bytes(&trimmed[..name_end]));
+    let interpreter = if interpreter.is_absolute() {
+        interpreter
+    } else {
+        cwd.join(interpreter)
+    };
+    let resolved = fs::canonicalize(&interpreter).map_err(|error| {
+        format!(
+            "cannot resolve script interpreter {}: {error}",
+            interpreter.display()
+        )
+    })?;
+    Ok(ExecTarget {
+        proc_exe: resolved,
+        kind: ExecKind::Direct,
+    })
+}
+
+fn shell_interpreter() -> Result<PathBuf, String> {
+    fs::canonicalize("/bin/sh").map_err(|error| format!("cannot resolve /bin/sh: {error}"))
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -262,7 +384,10 @@ fn join_app(
                 || error.kind() == std::io::ErrorKind::ConnectionRefused =>
         {
             if allow_direct_without_daemon {
-                // The default socket has no daemon, so there is no VPN session.
+                // Only a missing or refused default socket proves there is no
+                // daemon and therefore no VPN session. Other errors (such as
+                // PermissionDenied) fail closed below: a daemon may own the
+                // session and its app rules even when we cannot reach it.
                 return Ok(());
             }
             return Err(format!(
@@ -347,6 +472,19 @@ mod tests {
         path
     }
 
+    fn temp_executable(name: &str, content: &[u8]) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_socket(name).with_extension("bin");
+        fs::write(&path, content).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn canonical(path: &Path) -> PathBuf {
+        fs::canonicalize(path).unwrap()
+    }
+
     fn serve_once(response: Response) -> (PathBuf, std::thread::JoinHandle<String>) {
         let path = temp_socket("server");
         let listener = UnixListener::bind(&path).unwrap();
@@ -397,15 +535,88 @@ mod tests {
 
     #[test]
     fn script_is_classified_by_its_shebang_interpreter() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = temp_socket("script").with_extension("sh");
-        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        let exe = proc_exe_path(&path).unwrap();
-        assert_eq!(exe, fs::canonicalize("/bin/sh").unwrap());
+        let path = temp_executable("script", b"#!/bin/sh\nexit 0\n");
+        let target = classify_executable(&path, Path::new("/")).unwrap();
+        assert_eq!(target.proc_exe, canonical(Path::new("/bin/sh")));
+        assert_eq!(target.kind, ExecKind::Direct);
         let _ = fs::remove_file(&path);
     }
+
+    #[test]
+    fn no_shebang_executable_is_classified_as_bin_sh() {
+        // execve rejects this file with ENOEXEC; execvp then runs /bin/sh, so
+        // /proc/<pid>/exe is /bin/sh and /bin/sh app rules must match.
+        let path = temp_executable("plain", b"echo hi\n");
+        let target = classify_executable(&path, Path::new("/")).unwrap();
+        assert_eq!(target.proc_exe, canonical(Path::new("/bin/sh")));
+        assert_eq!(target.kind, ExecKind::ShellFallback);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn elf_executable_is_classified_as_itself() {
+        let path = temp_executable("fake-elf", b"\x7fELF\x02\x01\x01\x00rest");
+        let path = canonical(&path);
+        let target = classify_executable(&path, Path::new("/")).unwrap();
+        assert_eq!(target.proc_exe, path);
+        assert_eq!(target.kind, ExecKind::Direct);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn relative_shebang_interpreter_is_resolved_against_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = temp_socket("relative-dir");
+        fs::create_dir_all(&directory).unwrap();
+        let interpreter = directory.join("interp");
+        fs::write(&interpreter, b"\x7fELFfake").unwrap();
+        fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = directory.join("interp-link");
+        std::os::unix::fs::symlink(&interpreter, &link).unwrap();
+        let script = directory.join("script");
+        fs::write(&script, b"#! ./interp-link -e\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = classify_executable(&script, &directory).unwrap();
+        assert_eq!(target.proc_exe, canonical(&interpreter));
+        assert_eq!(target.kind, ExecKind::Direct);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn long_shebang_argument_does_not_truncate_interpreter() {
+        let mut content = b"#!/bin/sh ".to_vec();
+        content.extend_from_slice(&[b'x'; 400]);
+        content.push(b'\n');
+        let path = temp_executable("long-shebang", &content);
+
+        let target = classify_executable(&path, Path::new("/")).unwrap();
+        assert_eq!(target.proc_exe, canonical(Path::new("/bin/sh")));
+        assert_eq!(target.kind, ExecKind::Direct);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn truncated_shebang_interpreter_is_rejected() {
+        let mut content = b"#!/".to_vec();
+        content.extend_from_slice(&[b'x'; 400]);
+        let path = temp_executable("truncated-shebang", &content);
+
+        let error = classify_executable(&path, Path::new("/")).unwrap_err();
+        assert!(error.contains("truncated"), "{error}");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn shebang_without_interpreter_falls_back_to_bin_sh() {
+        let path = temp_executable("empty-shebang", b"#!\n");
+        let target = classify_executable(&path, Path::new("/")).unwrap();
+        assert_eq!(target.proc_exe, canonical(Path::new("/bin/sh")));
+        assert_eq!(target.kind, ExecKind::ShellFallback);
+        let _ = fs::remove_file(&path);
+    }
+
     #[test]
     fn explicit_socket_missing_is_an_error() {
         let path = temp_socket("missing-explicit");
@@ -432,6 +643,19 @@ mod tests {
         join_app(&path, Path::new("/usr/bin/curl"), true).unwrap();
         let error = join_app(&path, Path::new("/usr/bin/curl"), false).unwrap_err();
         assert!(error.contains("not available"), "{error}");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unexpected_default_socket_error_fails_closed() {
+        // Only a missing or refused socket proves there is no daemon. A
+        // PermissionDenied-style error must not silently run the target
+        // outside the session's app rules.
+        let path = temp_socket("not-a-directory");
+        fs::write(&path, b"file").unwrap();
+        let nested = path.join("control.sock");
+        let error = join_app(&nested, Path::new("/usr/bin/curl"), true).unwrap_err();
+        assert!(error.contains("failed to connect"), "{error}");
         let _ = fs::remove_file(&path);
     }
 }

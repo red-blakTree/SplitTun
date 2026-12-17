@@ -41,6 +41,10 @@ pub enum Error {
     TunnelConfig(String),
     #[error("callback failed: {0}")]
     Callback(String),
+    #[error("invalid server URL: {0}")]
+    InvalidServerUrl(String),
+    #[error("transport socket protection failed: {0}")]
+    ProtectSocket(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -344,10 +348,15 @@ impl CallbackContext {
                 )
             };
             if result != 0 {
-                tracing::warn!(
-                    "failed to set transport socket mark: {}",
+                // A transport socket without its bypass mark can be captured
+                // by the split-tunnel rules. Report the failure as a session
+                // error and interrupt libopenconnect instead of letting the
+                // tunnel continue in a partially protected state.
+                self.fail(Error::ProtectSocket(format!(
+                    "failed to set SO_MARK on transport socket: {}",
                     std::io::Error::last_os_error()
-                );
+                )));
+                return;
             }
         }
         let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -388,11 +397,9 @@ impl CallbackContext {
 }
 
 extern "C" fn protect_socket_cb(privdata: *mut c_void, fd: c_int) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(context) = context_from(privdata) {
-            context.protect_socket(fd);
-        }
-    }));
+    guarded_callback(privdata, "protect_socket", |context| {
+        context.protect_socket(fd);
+    });
 }
 
 fn set_option_value(opt: *mut ffi::oc_form_opt, value: &str) -> Result<(), Error> {
@@ -467,29 +474,33 @@ extern "C" fn process_auth_form_cb(privdata: *mut c_void, form: *mut ffi::oc_aut
 }
 
 extern "C" fn setup_tun_cb(privdata: *mut c_void) {
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(context) = context_from(privdata) {
-            context.handle_tunnel_ready(false);
-        }
-    }));
-    if result.is_err()
-        && let Some(context) = context_from(privdata)
-    {
-        context.fail(Error::Callback("panic in setup_tun callback".into()));
-    }
+    guarded_callback(privdata, "setup_tun", |context| {
+        context.handle_tunnel_ready(false);
+    });
 }
 
 extern "C" fn reconnected_cb(privdata: *mut c_void) {
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(context) = context_from(privdata) {
-            context.handle_tunnel_ready(true);
+    guarded_callback(privdata, "reconnected", |context| {
+        context.handle_tunnel_ready(true);
+    });
+}
+
+/// Runs an FFI callback body without letting a panic unwind across `extern "C"`.
+/// A panic in the body becomes a recorded session error and interrupts the
+/// library; the outer guard also contains panics from error reporting itself.
+fn guarded_callback(
+    privdata: *mut c_void,
+    name: &'static str,
+    body: impl FnOnce(&CallbackContext),
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(context) = context_from(privdata) else {
+            return;
+        };
+        if catch_unwind(AssertUnwindSafe(|| body(context))).is_err() {
+            context.fail(Error::Callback(format!("panic in {name} callback")));
         }
     }));
-    if result.is_err()
-        && let Some(context) = context_from(privdata)
-    {
-        context.fail(Error::Callback("panic in reconnected callback".into()));
-    }
 }
 
 fn context_from<'a>(privdata: *mut c_void) -> Option<&'a CallbackContext> {
@@ -648,6 +659,7 @@ pub fn run(
     callbacks: SessionCallbacks,
     cancel: CancelHandle,
 ) -> Result<(), Error> {
+    validate_server_url(&config.server_url)?;
     let context = Box::new(CallbackContext {
         username: config.username,
         password: RefCell::new(config.password),
@@ -745,6 +757,9 @@ unsafe fn drive(
     context.clear_password();
 
     let ret = unsafe { ffi::openconnect_make_cstp_connection(vpninfo) };
+    if let Some(error) = context.take_error() {
+        return Err(error);
+    }
     if ret != 0 {
         if context.cancel.is_cancelled() {
             return Ok(());
@@ -765,6 +780,34 @@ unsafe fn drive(
     Err(Error::Library(format!(
         "session ended unexpectedly (openconnect_mainloop returned {ret})"
     )))
+}
+
+/// Mirrors the profile validation done by the daemon so the FFI boundary is
+/// safe even for `Request::Connect`, which bypasses profile validation.
+/// `openconnect_parse_url` takes a C string and would silently truncate a URL
+/// at an embedded NUL byte.
+fn validate_server_url(server_url: &str) -> Result<(), Error> {
+    if !(server_url.starts_with("http://") || server_url.starts_with("https://")) {
+        return Err(Error::InvalidServerUrl("must be an http(s) URL".into()));
+    }
+    if server_url
+        .chars()
+        .any(|character| character == '\0' || character.is_whitespace())
+    {
+        return Err(Error::InvalidServerUrl(
+            "must not contain NUL bytes or whitespace".into(),
+        ));
+    }
+    let authority = server_url
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default())
+        .unwrap_or_default();
+    if authority.contains('@') {
+        return Err(Error::InvalidServerUrl(
+            "must not contain userinfo; credentials belong in the vault".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -981,5 +1024,61 @@ mod tests {
 
         assert!(context.process_auth_form(&mut form).is_err());
         assert!(context.process_auth_form(&mut form).is_err());
+    }
+
+    #[test]
+    fn validates_server_url_before_ffi() {
+        assert!(validate_server_url("https://vpn.example.com").is_ok());
+        assert!(validate_server_url("http://vpn.example.com/path?x=1").is_ok());
+        for invalid in [
+            "",
+            "ftp://vpn.example.com",
+            "https://vpn.example.com\0.evil.example",
+            " https://vpn.example.com",
+            "https://vpn.example.com\r\n",
+            "https://vpn example.com",
+            "https://user@vpn.example.com",
+            "https://user:pass@vpn.example.com",
+        ] {
+            assert!(
+                matches!(
+                    validate_server_url(invalid),
+                    Err(Error::InvalidServerUrl(_))
+                ),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_transport_socket_mark_is_a_session_error() {
+        let mut context = test_context();
+        context.protect_socket_mark = Some(0x54);
+        context.protect_socket(-1);
+
+        let error = context
+            .take_error()
+            .expect("SO_MARK failure must fail the session, not only warn");
+        assert!(matches!(error, Error::ProtectSocket(_)), "{error:?}");
+    }
+
+    #[test]
+    fn tunnel_callback_panics_are_recorded_as_session_errors() {
+        let context = test_context();
+        let privdata = (&*context as *const CallbackContext)
+            .cast_mut()
+            .cast::<c_void>();
+        guarded_callback(privdata, "setup_tun", |_| panic!("boom"));
+
+        let error = context
+            .take_error()
+            .expect("panic must be recorded as a session error");
+        assert!(
+            matches!(
+                &error,
+                Error::Callback(message) if message == "panic in setup_tun callback"
+            ),
+            "{error:?}"
+        );
     }
 }
