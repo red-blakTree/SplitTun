@@ -1,40 +1,58 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import {
-    errorMessage,
-    getApps,
-    getRules,
-    replaceRules,
-    type AppInfo,
-    type Rule,
-  } from '../lib/api';
+  import { getApps, type AppInfo, type Rule } from '../lib/api';
   import ConfirmDialog from '../lib/ConfirmDialog.svelte';
+  import { friendlyErrorMessage } from '../lib/errors';
   import Icon from '../lib/Icon.svelte';
+  import { nextPriority, rulesStore } from '../lib/rules.svelte';
 
-  const MAX_PRIORITY = 4_294_967_295;
+  type AppFilter = 'all' | 'with-rule' | 'without-rule';
+
+  const FILTER_OPTIONS: { value: AppFilter; label: string }[] = [
+    { value: 'all', label: '全部' },
+    { value: 'with-rule', label: '已有规则' },
+    { value: 'without-rule', label: '未加规则' },
+  ];
 
   let apps = $state<AppInfo[]>([]);
-  let rules = $state<Rule[]>([]);
   let loaded = $state(false);
   let loading = $state(false);
   let appsError = $state<string | null>(null);
-  let rulesError = $state<string | null>(null);
-  let rulesLoaded = $state(false);
   let actionError = $state<string | null>(null);
   let notice = $state<string | null>(null);
-  let busy = $state(false);
   let addingPath = $state<string | null>(null);
+  let searchQuery = $state('');
+  let filter = $state<AppFilter>('all');
 
   let pendingDelete = $state<Rule | null>(null);
   let deleteError = $state<string | null>(null);
 
+  const rules = $derived(rulesStore.rules);
+  const rulesLoaded = $derived(rulesStore.loaded);
+  const rulesError = $derived(rulesStore.loadError);
+  const busy = $derived(rulesStore.busy || addingPath !== null);
+
   const appRules = $derived(
-    rules
-      .filter((rule) => rule.match.type === 'app')
-      .slice()
-      .sort((a, b) => a.priority - b.priority),
+    rules.filter((rule) => rule.match.type === 'app').slice().sort((a, b) => a.priority - b.priority),
   );
   const appPatterns = $derived(new Set(appRules.map((rule) => rule.match.pattern)));
+  const withRuleCount = $derived(apps.filter((app) => appPatterns.has(app.exe_path)).length);
+  const filteredApps = $derived.by(() => {
+    const keyword = searchQuery.trim().toLowerCase();
+    return apps.filter((app) => {
+      if (keyword && !`${app.name} ${app.exe_path}`.toLowerCase().includes(keyword)) {
+        return false;
+      }
+      const hasRule = appPatterns.has(app.exe_path);
+      if (filter === 'with-rule') {
+        return hasRule;
+      }
+      if (filter === 'without-rule') {
+        return !hasRule;
+      }
+      return true;
+    });
+  });
 
   function sortApps(list: AppInfo[]): AppInfo[] {
     return [...list].sort(
@@ -42,12 +60,45 @@
     );
   }
 
-  function sortRules(list: Rule[]): Rule[] {
-    return [...list].sort((a, b) => a.priority - b.priority);
+  /** app 规则按可执行文件绝对路径匹配；命令中的路径按 shell 规则加引号。 */
+  function launchCommand(exePath: string): string {
+    const quoted = /^[A-Za-z0-9_./:@%+=,-]+$/.test(exePath)
+      ? exePath
+      : `'${exePath.replace(/'/g, "'\\''")}'`;
+    return `splitun-launch ${quoted}`;
   }
 
-  function cloneRules(list: Rule[]): Rule[] {
-    return list.map((rule) => ({ ...rule, match: { ...rule.match } }));
+  async function copyToClipboard(text: string): Promise<void> {
+    if (window.isSecureContext && typeof navigator.clipboard?.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    try {
+      if (!document.execCommand('copy')) {
+        throw new Error('当前浏览器不支持写入剪贴板');
+      }
+    } finally {
+      textarea.remove();
+    }
+  }
+
+  async function copyCommand(app: AppInfo) {
+    actionError = null;
+    notice = null;
+    const command = launchCommand(app.exe_path);
+    try {
+      await copyToClipboard(command);
+      notice = `已复制启动命令：${command}`;
+    } catch (err) {
+      actionError = `复制失败，请手动复制：${command}（${friendlyErrorMessage(err)}）`;
+    }
   }
 
   async function load() {
@@ -56,19 +107,14 @@
     }
     loading = true;
     appsError = null;
-    rulesError = null;
+    actionError = null;
+    notice = null;
     try {
-      const [appsResult, rulesResult] = await Promise.allSettled([getApps(), getRules()]);
+      const [appsResult] = await Promise.allSettled([getApps(), rulesStore.refresh()]);
       if (appsResult.status === 'fulfilled') {
         apps = sortApps(appsResult.value.apps);
       } else {
-        appsError = errorMessage(appsResult.reason);
-      }
-      if (rulesResult.status === 'fulfilled') {
-        rules = sortRules(rulesResult.value.rules);
-        rulesLoaded = true;
-      } else {
-        rulesError = errorMessage(rulesResult.reason);
+        appsError = friendlyErrorMessage(appsResult.reason);
       }
     } finally {
       loaded = true;
@@ -81,54 +127,42 @@
   });
 
   async function addVpnRule(app: AppInfo) {
-    if (busy || addingPath !== null) {
+    if (busy || !rulesLoaded || rulesError !== null) {
       return;
     }
-    busy = true;
-    addingPath = app.exe_path;
     actionError = null;
     notice = null;
-    const previous = cloneRules(rules);
+    addingPath = app.exe_path;
+    let addedPriority: number | null = null;
     try {
-      // 先读取最新全表，再以最大 priority + 10 分配新规则，最后 PUT 全表替换。
-      const latest = await getRules();
-      const latestRules = sortRules(latest.rules);
-      rules = latestRules;
-      rulesLoaded = true;
-      rulesError = null;
-
-      if (
-        latestRules.some(
-          (rule) => rule.match.type === 'app' && rule.match.pattern === app.exe_path,
-        )
-      ) {
-        actionError = `“${app.name}”已有匹配 ${app.exe_path} 的 app 规则，未重复添加。`;
+      // 写前由共享规则 store 重新读取最新全表，避免基于过期快照覆盖其他标签页的修改。
+      const result = await rulesStore.mutate((latest) => {
+        if (
+          latest.some((rule) => rule.match.type === 'app' && rule.match.pattern === app.exe_path)
+        ) {
+          return { error: `“${app.name}”已有匹配 ${app.exe_path} 的 app 规则，未重复添加。` };
+        }
+        const priority = nextPriority(latest);
+        if (priority === null) {
+          return { error: '现有规则的最大 priority 过高，无法再按 +10 分配新优先级。' };
+        }
+        addedPriority = priority;
+        const newRule: Rule = {
+          match: { type: 'app', pattern: app.exe_path },
+          action: 'vpn',
+          priority,
+          enabled: true,
+        };
+        return [...latest, newRule];
+      });
+      if (!result.ok) {
+        actionError = result.error ?? '添加 app 规则失败。';
         return;
       }
-
-      const maxPriority = latestRules.reduce((max, rule) => Math.max(max, rule.priority), 0);
-      if (maxPriority > MAX_PRIORITY - 10) {
-        actionError = '现有规则的最大 priority 过高，无法再按 +10 分配新优先级。';
-        return;
-      }
-
-      const newRule: Rule = {
-        match: { type: 'app', pattern: app.exe_path },
-        action: 'vpn',
-        priority: maxPriority + 10,
-        enabled: true,
-      };
-      const next = [...latestRules, newRule];
-      rules = sortRules(next);
-      const response = await replaceRules(next);
-      rules = sortRules(response.rules);
-      notice = `已为“${app.name}”添加 VPN 规则（app ${app.exe_path}，priority ${newRule.priority}）。`;
-    } catch (err) {
-      // 请求或 daemon 校验失败：回滚界面状态并显示错误。
-      rules = previous;
-      actionError = errorMessage(err);
+      notice = `已为“${app.name}”添加 VPN 规则（app ${app.exe_path}${
+        addedPriority === null ? '' : `，priority ${addedPriority}`
+      }）。`;
     } finally {
-      busy = false;
       addingPath = null;
     }
   }
@@ -154,41 +188,27 @@
       return;
     }
     const target = pendingDelete;
-    busy = true;
     deleteError = null;
     actionError = null;
     notice = null;
-    const previous = cloneRules(rules);
-    try {
-      const latest = await getRules();
-      const latestRules = sortRules(latest.rules);
-      rules = latestRules;
-      rulesLoaded = true;
-      rulesError = null;
-
-      const stillExists = latestRules.some(
+    const result = await rulesStore.mutate((latest) => {
+      const stillExists = latest.some(
         (rule) =>
           rule.priority === target.priority &&
           rule.match.type === 'app' &&
           rule.match.pattern === target.match.pattern,
       );
       if (!stillExists) {
-        deleteError = '该 app 规则已发生变化或不存在，列表已刷新，请检查后重试。';
-        return;
+        return { error: '该 app 规则已发生变化或不存在，列表已刷新，请检查后重试。' };
       }
-
-      const next = latestRules.filter((rule) => rule.priority !== target.priority);
-      rules = sortRules(next);
-      const response = await replaceRules(next);
-      rules = sortRules(response.rules);
-      pendingDelete = null;
-      notice = `已删除 app 规则 ${target.match.pattern}。`;
-    } catch (err) {
-      rules = previous;
-      deleteError = errorMessage(err);
-    } finally {
-      busy = false;
+      return latest.filter((rule) => rule.priority !== target.priority);
+    });
+    if (!result.ok) {
+      deleteError = result.error ?? '删除 app 规则失败。';
+      return;
     }
+    pendingDelete = null;
+    notice = `已删除 app 规则 ${target.match.pattern}。`;
   }
 </script>
 
@@ -217,6 +237,14 @@
       </button>
     </div>
   </header>
+
+  <div class="banner banner-info launch-hint" role="note">
+    <span class="banner-icon"><Icon name="info" size={16} /></span>
+    <span class="banner-text">
+      <strong>app 规则仅对通过 <code>splitun-launch</code> 启动的进程生效</strong>：直接启动的程序即使命中
+      app 规则也不会被分流。请用 <code>splitun-launch &lt;exe&gt;</code> 启动目标程序（下方每个应用都提供可复制的完整命令）。
+    </span>
+  </div>
 
   {#if !loaded}
     <div class="card">
@@ -278,51 +306,116 @@
             </span>
           </div>
         {/if}
-        <div class="table-wrap">
-          <table class="table">
-            <thead>
-              <tr>
-                <th>应用</th>
-                <th>可执行文件</th>
-                <th class="col-actions">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each apps as app (app.exe_path)}
-                <tr>
-                  <td class="col-narrow">
-                    <span class="app-name">{app.name}</span>
-                  </td>
-                  <td>
-                    <span class="mono break-all">{app.exe_path}</span>
-                  </td>
-                  <td class="col-actions">
-                    {#if appPatterns.has(app.exe_path)}
-                      <span class="badge badge-success">
-                        <Icon name="check" size={12} />
-                        已有 app 规则
-                      </span>
-                    {:else}
-                      <button
-                        type="button"
-                        class="btn btn-sm btn-primary"
-                        onclick={() => void addVpnRule(app)}
-                        disabled={busy || !rulesLoaded || rulesError !== null}
-                      >
-                        {#if addingPath === app.exe_path}
-                          <span class="spinner spinner-sm"></span>
-                        {:else}
-                          <Icon name="plus" size={14} />
-                        {/if}
-                        添加 VPN 规则
-                      </button>
-                    {/if}
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
+
+        <div class="apps-toolbar">
+          <label class="search-field">
+            搜索
+            <input
+              class="input search-input"
+              type="search"
+              bind:value={searchQuery}
+              placeholder="按应用名称或可执行文件路径搜索"
+              aria-label="搜索应用名称或路径"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </label>
+          <div class="filter-group" role="group" aria-label="按规则状态过滤应用">
+            {#each FILTER_OPTIONS as option (option.value)}
+              <button
+                type="button"
+                class="btn btn-sm"
+                class:btn-primary={filter === option.value}
+                aria-pressed={filter === option.value}
+                onclick={() => (filter = option.value)}
+              >
+                {option.label}
+              </button>
+            {/each}
+          </div>
+          <span class="muted small apps-count">
+            显示 {filteredApps.length} / {apps.length} 个 · 已有规则 {withRuleCount} 个
+          </span>
         </div>
+
+        {#if filteredApps.length === 0}
+          <div class="empty-state">
+            <span class="empty-icon"><Icon name="grid" size={20} /></span>
+            <span class="empty-title">没有匹配的应用</span>
+            <span class="empty-text">调整搜索关键词或规则状态过滤条件后重试。</span>
+            <button
+              type="button"
+              class="btn btn-sm"
+              onclick={() => {
+                searchQuery = '';
+                filter = 'all';
+              }}
+            >
+              清除筛选
+            </button>
+          </div>
+        {:else}
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>应用</th>
+                  <th>可执行文件</th>
+                  <th>启动命令（仅经此启动才会命中 app 规则）</th>
+                  <th class="col-actions">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each filteredApps as app (app.exe_path)}
+                  <tr>
+                    <td class="col-narrow">
+                      <span class="app-name">{app.name}</span>
+                    </td>
+                    <td>
+                      <span class="mono break-all">{app.exe_path}</span>
+                    </td>
+                    <td>
+                      <div class="command-cell">
+                        <code class="launch-command mono">{launchCommand(app.exe_path)}</code>
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          title="复制启动命令"
+                          aria-label={`复制 ${app.name} 的启动命令`}
+                          onclick={() => void copyCommand(app)}
+                        >
+                          复制
+                        </button>
+                      </div>
+                    </td>
+                    <td class="col-actions">
+                      {#if appPatterns.has(app.exe_path)}
+                        <span class="badge badge-success">
+                          <Icon name="check" size={12} />
+                          已有 app 规则
+                        </span>
+                      {:else}
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-primary"
+                          onclick={() => void addVpnRule(app)}
+                          disabled={busy || !rulesLoaded || rulesError !== null}
+                        >
+                          {#if addingPath === app.exe_path}
+                            <span class="spinner spinner-sm"></span>
+                          {:else}
+                            <Icon name="plus" size={14} />
+                          {/if}
+                          添加 VPN 规则
+                        </button>
+                      {/if}
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
       {/if}
     </section>
 
@@ -357,7 +450,10 @@
         <div class="empty-state">
           <span class="empty-icon"><Icon name="shield" size={20} /></span>
           <span class="empty-title">还没有应用规则</span>
-          <span class="empty-text">在上方列表中点击“添加 VPN 规则”，即可为运行中的应用创建 app 规则。</span>
+          <span class="empty-text">
+            在上方列表中点击“添加 VPN 规则”，即可为运行中的应用创建 app 规则；之后用对应的
+            <code>splitun-launch</code> 命令启动该应用才会生效。
+          </span>
         </div>
       {:else}
         <div class="table-wrap">
@@ -427,6 +523,68 @@
 <style>
   .card-banner {
     margin-bottom: 12px;
+  }
+
+  .launch-hint {
+    align-items: flex-start;
+  }
+
+  .launch-hint code,
+  .launch-command {
+    padding: 1px 5px;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    background: var(--surface-2);
+    font-size: 12px;
+  }
+
+  .launch-command {
+    display: inline-block;
+    max-width: 100%;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+  }
+
+  .apps-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+
+  .search-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+
+  .search-field .search-input {
+    width: min(320px, 60vw);
+    min-height: 32px;
+    padding: 4px 10px;
+    font-size: 13px;
+  }
+
+  .filter-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .apps-count {
+    margin-left: auto;
+  }
+
+  .command-cell {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
   }
 
   .app-name {

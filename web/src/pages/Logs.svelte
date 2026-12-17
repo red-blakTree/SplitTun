@@ -1,39 +1,71 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { errorMessage, getLogs, openLogStream, type LogEntry } from '../lib/api';
+  import { onMount, untrack } from 'svelte';
+  import { getLogs, openLogStream, type LogEntry } from '../lib/api';
+  import { connectionStore } from '../lib/connection.svelte';
+  import { friendlyErrorMessage } from '../lib/errors';
   import { formatDateTime, formatLogTime } from '../lib/format';
   import Icon from '../lib/Icon.svelte';
 
   const LEVEL_OPTIONS = ['ERROR', 'WARN', 'INFO', 'DEBUG', 'TRACE'];
+  const MAX_ENTRIES = 2000;
+  const MAX_BUFFERED = 2000;
+  const RECONNECT_BASE_DELAY_MS = 1000;
+  const RECONNECT_MAX_DELAY_MS = 15000;
 
   let entries = $state<LogEntry[]>([]);
   let buffered = $state<LogEntry[]>([]);
   let levelFilter = $state('ALL');
+  let keyword = $state('');
   let paused = $state(false);
   let autoScroll = $state(true);
+  let autoWrap = $state(true);
+  let newLogCount = $state(0);
 
   let loadedOnce = $state(false);
   let historyLoading = $state(false);
   let historyError = $state<string | null>(null);
   let invalidFrames = $state(0);
+  let actionError = $state<string | null>(null);
+  let actionNotice = $state<string | null>(null);
 
   type WsState = 'connecting' | 'open' | 'closed';
   let wsState = $state<WsState>('closed');
   let wsError = $state<string | null>(null);
+  let reconnectCount = $state(0);
+  let pageActive = $state(false);
 
   let logViewport = $state<HTMLDivElement>();
 
   // 非响应式内部状态。
   let socket: WebSocket | null = null;
-  let disposed = false;
   let refreshToken = 0;
+  let reconnectTimer: number | null = null;
+  let reconnectAttempts = 0;
+  let flushTimer: number | null = null;
+  let pendingEntries: LogEntry[] = [];
   const seenSeqs = new Set<number>();
 
-  const displayed = $derived(
-    levelFilter === 'ALL'
-      ? entries
-      : entries.filter((entry) => entry.level.toUpperCase() === levelFilter),
+  // 实时日志流需要 daemon 存活；daemon 在空闲时会退出，因此只在连接/清理等活跃状态下保持 WebSocket。
+  const daemonActive = $derived(
+    connectionStore.state !== null && connectionStore.state !== 'idle',
   );
+  const shouldStream = $derived(pageActive && daemonActive && !historyLoading);
+  const displayed = $derived.by(() => {
+    const needle = keyword.trim().toLowerCase();
+    return entries.filter((entry) => {
+      if (levelFilter !== 'ALL' && entry.level.toUpperCase() !== levelFilter) {
+        return false;
+      }
+      if (!needle) {
+        return true;
+      }
+      return (
+        entry.message.toLowerCase().includes(needle) ||
+        entry.target.toLowerCase().includes(needle) ||
+        entry.level.toLowerCase().includes(needle)
+      );
+    });
+  });
 
   function isLogEntry(value: unknown): value is LogEntry {
     if (!value || typeof value !== 'object') {
@@ -47,6 +79,13 @@
       typeof candidate.target === 'string' &&
       typeof candidate.message === 'string'
     );
+  }
+
+  function clearReconnectTimer() {
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
   }
 
   function closeSocket() {
@@ -68,26 +107,35 @@
     }
   }
 
-  function appendEntries(incoming: LogEntry[]) {
-    const accepted: LogEntry[] = [];
-    for (const entry of incoming) {
-      if (seenSeqs.has(entry.seq)) {
-        continue;
-      }
-      seenSeqs.add(entry.seq);
-      accepted.push(entry);
-    }
-    if (accepted.length === 0) {
-      return;
-    }
-    if (paused) {
-      buffered = [...buffered, ...accepted];
-    } else {
-      entries = [...entries, ...accepted];
-    }
+  function stopStream() {
+    clearReconnectTimer();
+    closeSocket();
+    wsState = 'closed';
+    wsError = null;
+    reconnectAttempts = 0;
+    reconnectCount = 0;
   }
 
-  function openSocket() {
+  function scheduleReconnect() {
+    if (reconnectTimer !== null || !shouldStream) {
+      return;
+    }
+    const delay = Math.min(
+      RECONNECT_MAX_DELAY_MS,
+      RECONNECT_BASE_DELAY_MS * 2 ** reconnectAttempts,
+    );
+    reconnectAttempts += 1;
+    reconnectCount = reconnectAttempts;
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      if (!shouldStream) {
+        return;
+      }
+      connectSocket();
+    }, delay);
+  }
+
+  function connectSocket() {
     closeSocket();
     wsState = 'connecting';
     wsError = null;
@@ -96,7 +144,8 @@
       next = openLogStream();
     } catch (error) {
       wsState = 'closed';
-      wsError = errorMessage(error);
+      wsError = friendlyErrorMessage(error);
+      scheduleReconnect();
       return;
     }
     socket = next;
@@ -107,6 +156,8 @@
       }
       wsState = 'open';
       wsError = null;
+      reconnectAttempts = 0;
+      reconnectCount = 0;
     };
 
     next.onmessage = (event: MessageEvent) => {
@@ -131,7 +182,7 @@
         'error' in parsed &&
         typeof (parsed as { error: unknown }).error === 'string'
       ) {
-        wsError = (parsed as { error: string }).error;
+        wsError = friendlyErrorMessage((parsed as { error: string }).error);
         return;
       }
       if (!isLogEntry(parsed)) {
@@ -145,9 +196,10 @@
       if (socket !== next) {
         return;
       }
-      // 浏览器随后会触发 close；这里先更新状态，提示用户可以手动刷新/重连。
       wsState = 'closed';
-      wsError = '实时日志连接出错';
+      if (!wsError) {
+        wsError = '实时日志连接出错。';
+      }
     };
 
     next.onclose = () => {
@@ -156,26 +208,98 @@
       }
       socket = null;
       wsState = 'closed';
+      if (shouldStream) {
+        scheduleReconnect();
+      }
     };
   }
 
-  /**
-   * 读取历史日志（GET /api/v1/logs?limit=200），成功后连接 WebSocket。
-   * 仅在页面加载或用户点击“刷新/重连”时调用，不做定时轮询或自动重连。
-   */
+  function retryNow() {
+    if (!shouldStream) {
+      return;
+    }
+    clearReconnectTimer();
+    reconnectAttempts = 0;
+    reconnectCount = 0;
+    connectSocket();
+  }
+
+  function clearPendingFlush() {
+    if (flushTimer !== null) {
+      window.clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    pendingEntries = [];
+  }
+
+  function pruneSeenSeqs() {
+    const keep = new Set<number>();
+    for (const entry of entries) {
+      keep.add(entry.seq);
+    }
+    for (const entry of buffered) {
+      keep.add(entry.seq);
+    }
+    for (const seq of seenSeqs) {
+      if (!keep.has(seq)) {
+        seenSeqs.delete(seq);
+      }
+    }
+  }
+
+  function appendEntries(incoming: LogEntry[]) {
+    const accepted: LogEntry[] = [];
+    for (const entry of incoming) {
+      if (seenSeqs.has(entry.seq)) {
+        continue;
+      }
+      seenSeqs.add(entry.seq);
+      accepted.push(entry);
+    }
+    if (accepted.length === 0) {
+      return;
+    }
+    pendingEntries.push(...accepted);
+    if (flushTimer !== null) {
+      return;
+    }
+    // 批量合并同一时间窗口内收到的日志，避免每条日志都复制整个数组。
+    flushTimer = window.setTimeout(() => {
+      flushTimer = null;
+      flushPending();
+    }, 50);
+  }
+
+  function flushPending() {
+    if (pendingEntries.length === 0) {
+      return;
+    }
+    const batch = pendingEntries;
+    pendingEntries = [];
+    if (paused) {
+      buffered = [...buffered, ...batch].slice(-MAX_BUFFERED);
+    } else {
+      entries = [...entries, ...batch].slice(-MAX_ENTRIES);
+      if (!autoScroll) {
+        newLogCount += batch.length;
+      }
+    }
+    pruneSeenSeqs();
+  }
+
   async function refreshLogs() {
     const token = ++refreshToken;
-    closeSocket();
-    wsState = 'closed';
-    wsError = null;
+    clearPendingFlush();
     historyError = null;
+    actionError = null;
+    actionNotice = null;
     historyLoading = true;
     try {
       const response = await getLogs(200);
-      if (token !== refreshToken || disposed) {
+      if (token !== refreshToken) {
         return;
       }
-      const history = response.entries.filter(isLogEntry);
+      const history = response.entries.filter(isLogEntry).slice(-MAX_ENTRIES);
       seenSeqs.clear();
       for (const entry of history) {
         seenSeqs.add(entry.seq);
@@ -183,9 +307,11 @@
       entries = history;
       buffered = [];
       invalidFrames = 0;
+      newLogCount = 0;
+      autoScroll = true;
     } catch (error) {
-      if (token === refreshToken && !disposed) {
-        historyError = errorMessage(error);
+      if (token === refreshToken) {
+        historyError = friendlyErrorMessage(error);
       }
       return;
     } finally {
@@ -194,10 +320,6 @@
         historyLoading = false;
       }
     }
-    if (token !== refreshToken || disposed) {
-      return;
-    }
-    openSocket();
   }
 
   function togglePause() {
@@ -206,17 +328,29 @@
       return;
     }
     paused = false;
+    // 先结算挂起的批次（此时暂停已解除，会进入 entries），再追加暂停期间的缓冲。
+    flushPending();
     if (buffered.length > 0) {
-      entries = [...entries, ...buffered];
+      const batch = buffered;
       buffered = [];
+      entries = [...entries, ...batch].slice(-MAX_ENTRIES);
+      if (!autoScroll) {
+        newLogCount += batch.length;
+      }
     }
+    pruneSeenSeqs();
   }
 
   function clearLocal() {
-    // 只清空本页面内存中的显示与暂停缓冲，不影响 daemon 的日志缓冲。
+    // 只清空本页面内存中的显示与暂停缓冲，不影响 daemon 的日志缓冲；同时清理去重集合。
+    clearPendingFlush();
     entries = [];
     buffered = [];
+    seenSeqs.clear();
+    newLogCount = 0;
     autoScroll = true;
+    actionError = null;
+    actionNotice = null;
   }
 
   function handleScroll() {
@@ -224,7 +358,85 @@
     if (!viewport) {
       return;
     }
-    autoScroll = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 32;
+    const atBottom =
+      viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 32;
+    autoScroll = atBottom;
+    if (atBottom && newLogCount > 0) {
+      newLogCount = 0;
+    }
+  }
+
+  function scrollToBottom() {
+    autoScroll = true;
+    newLogCount = 0;
+    const viewport = logViewport;
+    if (viewport) {
+      viewport.scrollTop = viewport.scrollHeight;
+    }
+  }
+
+  function formatEntry(entry: LogEntry): string {
+    return `${formatDateTime(entry.timestamp_ms)} [${entry.level}] ${entry.target}: ${entry.message}`;
+  }
+
+  function formatEntries(list: LogEntry[]): string {
+    return list.map(formatEntry).join('\n');
+  }
+
+  async function copyToClipboard(text: string): Promise<void> {
+    if (window.isSecureContext && typeof navigator.clipboard?.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    try {
+      if (!document.execCommand('copy')) {
+        throw new Error('当前浏览器不支持写入剪贴板');
+      }
+    } finally {
+      textarea.remove();
+    }
+  }
+
+  async function copyDisplayed() {
+    actionError = null;
+    actionNotice = null;
+    if (displayed.length === 0) {
+      return;
+    }
+    try {
+      await copyToClipboard(formatEntries(displayed));
+      actionNotice = `已复制当前显示的 ${displayed.length} 条日志。`;
+    } catch (error) {
+      actionError = `复制日志失败：${friendlyErrorMessage(error)}`;
+    }
+  }
+
+  function exportDisplayed() {
+    actionError = null;
+    actionNotice = null;
+    if (displayed.length === 0) {
+      return;
+    }
+    const blob = new Blob([`${formatEntries(displayed)}\n`], {
+      type: 'text/plain;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    link.href = url;
+    link.download = `splitun-logs-${stamp}.log`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    actionNotice = `已导出当前显示的 ${displayed.length} 条日志。`;
   }
 
   function levelBadgeClass(level: string): string {
@@ -253,10 +465,22 @@
     }
   }
 
-  // 新日志追加后，仅在用户停留在底部时自动滚动。
+  // 实时流生命周期：页面活跃且 daemon 处于活跃状态时才连接；历史刷新期间暂停连接。
   $effect(() => {
-    const count = displayed.length;
-    if (count === 0 || !autoScroll) {
+    if (!shouldStream) {
+      untrack(() => stopStream());
+      return;
+    }
+    untrack(() => connectSocket());
+    return () => {
+      stopStream();
+    };
+  });
+
+  // 停留在底部时自动跟随最新日志。
+  $effect(() => {
+    const list = displayed;
+    if (list.length === 0 || !autoScroll) {
       return;
     }
     const viewport = logViewport;
@@ -267,12 +491,14 @@
   });
 
   onMount(() => {
+    pageActive = true;
     void refreshLogs();
     return () => {
-      // 页面销毁时关闭 WebSocket，并阻止迟到的历史响应再发起新连接。
-      disposed = true;
+      // 离开页面（或登出导致页面卸载）时停止 WebSocket 与重连定时器。
+      pageActive = false;
       refreshToken += 1;
-      closeSocket();
+      stopStream();
+      clearPendingFlush();
     };
   });
 </script>
@@ -283,8 +509,8 @@
       <h1 class="page-title">日志</h1>
       <p class="page-subtitle">
         先用 <code>GET /api/v1/logs?limit=200</code> 读取历史，再连接
-        <code>/api/v1/logs</code> WebSocket 实时追加。空闲时不轮询 daemon，连接断开后也不会自动重连，
-        由你手动刷新。
+        <code>/api/v1/logs</code> WebSocket 实时追加。实时流只在 daemon 活跃（连接 / 断开 / 清理）时保持；daemon 空闲时会退出，
+        本页不轮询，变为活跃后自动连接并按退避重连。
       </p>
     </div>
   </header>
@@ -314,34 +540,68 @@
             刷新/重连
           </button>
         </div>
-      {:else if !historyLoading && wsState === 'closed'}
+      {:else if !daemonActive && !historyLoading}
+        <div class="banner banner-info" role="status">
+          <span class="banner-icon"><Icon name="info" size={16} /></span>
+          <span class="banner-text">
+            {connectionStore.state === null
+              ? '当前无法读取 daemon 连接状态，实时日志流暂未开启。刷新页面或确认 SplitTun daemon 正在运行后重试。'
+              : '当前没有活动的 VPN 连接，daemon 空闲时可能退出，因此未保持实时日志 WebSocket。连接 VPN 或 daemon 有活动任务后会自动开启实时流；也可以点击“刷新/重连”重新读取历史日志。'}
+          </span>
+        </div>
+      {/if}
+
+      {#if daemonActive && wsState === 'closed' && reconnectCount > 0 && !historyLoading}
         <div class="banner banner-warning" role="status">
           <span class="banner-icon"><Icon name="info" size={16} /></span>
           <span class="banner-text">
-            实时日志连接已断开{wsError ? `（${wsError}）` : ''}。空闲时 daemon 可能退出；本页不会自动轮询或重连，
-            请点击“刷新/重连”重新读取历史并建立连接。
+            实时日志连接已断开{wsError ? `（${wsError}）` : ''}，正在自动重连（第 {reconnectCount} 次）…
+            离开本页或 daemon 变为空闲后会停止重试。
           </span>
-          <button
-            type="button"
-            class="btn btn-sm"
-            onclick={() => void refreshLogs()}
-            disabled={historyLoading}
-          >
-            刷新/重连
+          <button type="button" class="btn btn-sm" onclick={retryNow} disabled={historyLoading}>
+            立即重连
           </button>
         </div>
       {/if}
 
+      {#if actionError}
+        <div class="banner banner-error" role="alert">
+          <span class="banner-icon"><Icon name="alert" size={16} /></span>
+          <span class="banner-text">{actionError}</span>
+        </div>
+      {/if}
+      {#if actionNotice}
+        <div class="banner banner-success" role="status">
+          <span class="banner-icon"><Icon name="check" size={16} /></span>
+          <span class="banner-text">{actionNotice}</span>
+        </div>
+      {/if}
+
       <div class="logs-status">
-        {#if wsState === 'open'}
+        {#if historyLoading}
+          <span class="badge badge-info">
+            <span class="spinner spinner-sm"></span>
+            刷新中…
+          </span>
+        {:else if wsState === 'open'}
           <span class="badge badge-success">
             <span class="status-dot"></span>
             实时连接
           </span>
-        {:else if historyLoading || wsState === 'connecting'}
+        {:else if wsState === 'connecting'}
           <span class="badge badge-info">
             <span class="spinner spinner-sm"></span>
-            {historyLoading ? '刷新中…' : '正在连接实时日志…'}
+            {reconnectCount > 0 ? `正在重连实时日志（第 ${reconnectCount} 次）…` : '正在连接实时日志…'}
+          </span>
+        {:else if !daemonActive}
+          <span class="badge badge-neutral">
+            <span class="status-dot"></span>
+            {connectionStore.state === null ? 'daemon 状态未知' : 'daemon 空闲 · 实时流未开启'}
+          </span>
+        {:else if reconnectCount > 0}
+          <span class="badge badge-warning">
+            <span class="spinner spinner-sm"></span>
+            实时连接中断，等待重连（第 {reconnectCount} 次）
           </span>
         {:else}
           <span class="badge badge-neutral">
@@ -356,24 +616,79 @@
           <span class="badge badge-warning">已忽略 {invalidFrames} 个无法解析的日志帧</span>
         {/if}
         <span class="logs-count muted small">
-          显示 {displayed.length} / 已加载 {entries.length} 条
+          显示 {displayed.length} / 已加载 {entries.length} 条（最多保留 {MAX_ENTRIES} 条）
         </span>
       </div>
 
       <div class="logs-toolbar">
-        <label class="filter-field">
-          级别
-          <select class="select" bind:value={levelFilter} aria-label="按日志级别过滤">
-            <option value="ALL">全部级别</option>
-            {#each LEVEL_OPTIONS as level (level)}
-              <option value={level}>{level}</option>
-            {/each}
-          </select>
-        </label>
+        <div class="toolbar-filters">
+          <label class="filter-field">
+            级别
+            <select class="select" bind:value={levelFilter} aria-label="按日志级别过滤">
+              <option value="ALL">全部级别</option>
+              {#each LEVEL_OPTIONS as level (level)}
+                <option value={level}>{level}</option>
+              {/each}
+            </select>
+          </label>
+          <label class="filter-field">
+            搜索
+            <input
+              class="input search-input"
+              type="search"
+              bind:value={keyword}
+              placeholder="消息 / target / 级别"
+              aria-label="按关键字搜索日志"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </label>
+        </div>
         <div class="toolbar-actions">
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={() => void refreshLogs()}
+            disabled={historyLoading}
+            title="重新读取历史日志并重建实时连接"
+          >
+            {#if historyLoading}
+              <span class="spinner spinner-sm"></span>
+            {:else}
+              <Icon name="refresh" size={14} />
+            {/if}
+            刷新/重连
+          </button>
           <button type="button" class="btn btn-sm" onclick={togglePause}>
             <Icon name={paused ? 'play' : 'pause'} size={14} />
             {paused ? '继续' : '暂停'}
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            aria-pressed={autoWrap}
+            title="切换日志消息是否自动换行"
+            onclick={() => (autoWrap = !autoWrap)}
+          >
+            {autoWrap ? '自动换行：开' : '自动换行：关'}
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={() => void copyDisplayed()}
+            disabled={displayed.length === 0}
+            title="复制当前筛选后显示的日志"
+          >
+            复制
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={exportDisplayed}
+            disabled={displayed.length === 0}
+            title="导出当前筛选后显示的日志为 .log 文件"
+          >
+            导出
           </button>
           <button
             type="button"
@@ -396,23 +711,36 @@
         </div>
       {/if}
 
+      {#if newLogCount > 0}
+        <div class="new-logs-bar" role="status" aria-live="polite">
+          <button type="button" class="btn btn-sm btn-primary" onclick={scrollToBottom}>
+            <Icon name="down" size={14} />
+            有 {newLogCount} 条新日志 · 回到底部
+          </button>
+        </div>
+      {/if}
+
       <div
         class="log-viewport"
+        class:no-wrap={!autoWrap}
         bind:this={logViewport}
         onscroll={handleScroll}
         role="log"
         aria-label="日志内容"
+        aria-busy={historyLoading}
       >
         {#if displayed.length === 0}
           <div class="log-empty">
             <span class="empty-icon"><Icon name="terminal" size={20} /></span>
             <span class="empty-title">
-              {entries.length === 0 ? '暂无日志' : '当前级别过滤下没有日志'}
+              {entries.length === 0 ? '暂无日志' : '当前筛选条件下没有日志'}
             </span>
             <span class="empty-text">
               {entries.length === 0
-                ? 'daemon 产生日志后会实时显示在这里。'
-                : '切换级别过滤条件即可查看其他日志。'}
+                ? daemonActive
+                  ? 'daemon 产生日志后会实时显示在这里。'
+                  : '当前没有活动的 VPN 连接，daemon 可能已空闲退出；连接 VPN 后实时日志会自动开启，也可以点击“刷新/重连”重新读取历史。'
+                : '调整级别筛选或清除搜索关键词即可查看其他日志。'}
             </span>
           </div>
         {:else}
@@ -432,7 +760,8 @@
       </div>
 
       <p class="logs-footnote muted small">
-        “清空显示”只清除本页面内存中的日志，不会删除 daemon 的日志缓冲；点击“刷新/重连”会重新读取最近 200 条历史。
+        “清空显示”只清除本页面内存中的日志与去重记录，不会删除 daemon 的日志缓冲；页面最多保留最近
+        {MAX_ENTRIES} 条日志。实时流仅在 daemon 活跃时连接，页面打开期间断线会自动退避重连，离开本页或登出时停止。
       </p>
     </section>
   {/if}
@@ -458,8 +787,15 @@
 
   .logs-toolbar {
     display: flex;
-    align-items: center;
+    align-items: flex-end;
     justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .toolbar-filters {
+    display: flex;
+    align-items: center;
     gap: 10px;
     flex-wrap: wrap;
   }
@@ -480,11 +816,23 @@
     font-size: 13px;
   }
 
+  .filter-field .search-input {
+    width: min(220px, 50vw);
+    min-height: 32px;
+    padding: 4px 10px;
+    font-size: 13px;
+  }
+
   .toolbar-actions {
     display: flex;
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
+  }
+
+  .new-logs-bar {
+    display: flex;
+    justify-content: center;
   }
 
   .log-viewport {
@@ -495,6 +843,10 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     background: var(--surface-2);
+  }
+
+  .log-viewport.no-wrap {
+    overflow-x: auto;
   }
 
   .log-lines {
@@ -559,6 +911,22 @@
     overflow-wrap: anywhere;
   }
 
+  .log-viewport.no-wrap .log-line {
+    grid-template-columns: max-content max-content max-content max-content;
+    width: max-content;
+    min-width: 100%;
+  }
+
+  .log-viewport.no-wrap .log-target {
+    overflow: visible;
+    white-space: pre;
+  }
+
+  .log-viewport.no-wrap .log-message {
+    white-space: pre;
+    overflow-wrap: normal;
+  }
+
   .log-empty {
     display: flex;
     flex-direction: column;
@@ -593,6 +961,10 @@
 
     .log-viewport {
       height: min(62vh, 520px);
+    }
+
+    .log-viewport.no-wrap .log-line {
+      flex-wrap: nowrap;
     }
   }
 </style>
