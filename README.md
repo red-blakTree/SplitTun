@@ -62,7 +62,10 @@ SplitTun 是面向 Linux 的 OpenConnect（AnyConnect 兼容）客户端。它�
 从对应 Actions run 下载 artifact 后安装：
 
 ```bash
+# openSUSE
 sudo zypper install ./splitun-<version>-<release>.x86_64.rpm
+# Fedora
+sudo dnf install ./splitun-<version>-<release>.x86_64.rpm
 sudo systemctl enable --now splitun.socket splitun-web.service
 ```
 
@@ -250,7 +253,7 @@ docs/                        design outline 与 Web API 契约
 - 首次连接且 daemon 尚无任何已知 IP 集合时，Kill switch 对域名流量只能做到 DNS fail-closed，对 app 规则只有空 cgroup；同一会话内重连会保留集合与 cgroup。连接状态、DNS 缓存与 Kill switch 状态不跨 daemon 退出持久化。
 - app 规则只对通过 `splitun-launch` 启动并进入 cgroup 的进程生效；`#!/usr/bin/env` 包装脚本不会追踪后续解释器；无 shebang 且非 ELF 的可执行文件按 execvp 语义经 `/bin/sh` 运行；相对 shebang 解释器按 launcher 当前工作目录解析；`socket cgroupv2` 无法关联 ICMP 等无 socket 流量。VPN 规则只对 fwmark 为 0 的出站包打标，进程自行设置其他非零 `SO_MARK` 的流量不会命中 VPN 规则（`0x54` 为 SplitTun bypass mark）。
 - 清理失败会后台重试直到成功；若 nft/路由/DNS 永久失败，daemon 会停留在 `disconnecting` 等待收敛，SIGTERM 也需等待清理完成。
-- 服务器证书只使用系统信任校验，不接受未知证书。认证只支持账号 + 密码表单；认证组下拉使用服务器默认选中项；多阶段/二次认证表单会显式报错。控制请求和认证上下文中的密码会清零，但 libopenconnect 库内部持有的副本无法清零。
+- 服务器证书只使用系统信任校验，不接受未知证书。认证支持账号 + 密码表单（用户名和密码可分步提交）；认证组下拉使用服务器默认选中项；含 Token/二次验证、SSO/SAML 或未知字段的表单会显式报错。控制请求和认证上下文中的密码会清零，但 libopenconnect 库内部持有的副本无法清零。
 - 主密码没有自动重置流程；遗忘后只能删除 `/var/lib/splitun/vault.json`。
 - `splitun-web` 是本地单管理员界面；会话 cookie 保存在 Web 进程内存中，重启 Web 后需要重新用启动 token 登录。Vault 解锁密钥绝对 300 秒后清零，过期后连接已保存密码需重新解锁。
 - RPM 构建在 GitHub Actions 的 Ubuntu runner 上完成；若目标发行版的 glibc/libopenconnect ABI 与 Ubuntu runner 不兼容，请从源码构建或自行打包。
