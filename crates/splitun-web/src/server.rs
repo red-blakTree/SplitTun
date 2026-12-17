@@ -1,16 +1,16 @@
 //! Axum REST/WebSocket server, static asset embedding and auth wiring.
 
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use axum::Json;
 use axum::Router;
+use axum::body::{Body, to_bytes};
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{FromRequestParts, Path, Query, Request, State, WebSocketUpgrade};
 use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::http::{StatusCode, Uri};
-use axum::middleware;
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
 use base64::Engine as _;
@@ -20,13 +20,15 @@ use rand::RngCore;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use splitun_protocol::{
-    AppInfo, ConnectionInfo, DnsStatus, PROTOCOL_VERSION, Profile, Request as ControlRequest,
-    Response as ControlResponse, Rule, SecretString, SystemInfo, VaultInfo,
+    AppInfo, ConnectionInfo, ConnectionState, DnsStatus, PROTOCOL_VERSION, Profile,
+    Request as ControlRequest, Response as ControlResponse, Rule, SecretString, SystemInfo,
+    VaultInfo,
 };
 use zeroize::Zeroizing;
 
-use crate::auth::{self, SESSION_COOKIE, constant_time_eq};
+use crate::auth::{self, LoginLimiter, SESSION_COOKIE, SessionStore, constant_time_eq};
 use crate::client::{ClientError, DaemonClient, LogSubscription};
+use crate::events::{self, EventHub};
 use crate::vault::{self, UNLOCK_TTL, VaultCache};
 
 #[derive(Clone)]
@@ -35,8 +37,10 @@ pub struct AppState {
     pub port: u16,
     pub startup_token: Arc<String>,
     pub vault: Arc<Mutex<VaultCache>>,
-    pub sessions: Arc<Mutex<HashSet<String>>>,
+    pub sessions: Arc<Mutex<SessionStore>>,
+    pub login_limiter: Arc<Mutex<LoginLimiter>>,
     pub edit_lock: Arc<tokio::sync::Mutex<()>>,
+    pub events: EventHub,
 }
 
 #[derive(RustEmbed)]
@@ -74,6 +78,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/apps", get(get_apps))
         .route("/api/v1/dns", get(get_dns))
         .route("/api/v1/logs", get(get_logs))
+        .route("/api/v1/events", get(get_events))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::auth_guard,
@@ -88,7 +93,76 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             auth::host_guard,
         ))
+        .layer(middleware::from_fn(error_envelope))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
+/// Defense-in-depth headers for embedded assets and API responses.
+async fn security_headers(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_owned();
+    let is_api = path == "/api" || path.starts_with("/api/");
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    if is_api {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    } else {
+        headers
+            .entry(header::CONTENT_SECURITY_POLICY)
+            .or_insert(HeaderValue::from_static(CONTENT_SECURITY_POLICY));
+    }
+    response
+}
+
+/// Ensure every error response carries the `{"error":"..."}` envelope, including
+/// extractor rejections and router-generated 405s that axum emits as plain text.
+async fn error_envelope(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    if !response.status().is_client_error() && !response.status().is_server_error() {
+        return response;
+    }
+    let is_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    if is_json {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, 64 * 1024).await.unwrap_or_default();
+    let detail = String::from_utf8_lossy(&bytes);
+    let detail = detail.trim();
+    let message = if detail.is_empty() {
+        parts
+            .status
+            .canonical_reason()
+            .unwrap_or("request failed")
+            .to_owned()
+    } else {
+        detail.to_owned()
+    };
+    let body = serde_json::json!({ "error": message }).to_string();
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = parts.status;
+    for (name, value) in parts.headers {
+        if let Some(name) = name
+            && name != header::CONTENT_TYPE
+            && name != header::CONTENT_LENGTH
+        {
+            response.headers_mut().insert(name, value);
+        }
+    }
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
 }
 
 #[derive(Debug)]
@@ -97,6 +171,7 @@ enum ApiError {
     Unauthorized(String),
     NotFound(String),
     Conflict(String),
+    TooManyRequests(String),
     Unavailable(String),
     Upstream(String),
 }
@@ -108,6 +183,7 @@ impl IntoResponse for ApiError {
             Self::Unauthorized(message) => (StatusCode::UNAUTHORIZED, message),
             Self::NotFound(message) => (StatusCode::NOT_FOUND, message),
             Self::Conflict(message) => (StatusCode::CONFLICT, message),
+            Self::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message),
             Self::Unavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             Self::Upstream(message) => (StatusCode::BAD_GATEWAY, message),
         };
@@ -146,6 +222,14 @@ async fn expect_ok(state: &AppState, request: ControlRequest) -> Result<(), ApiE
     match state.daemon.request(&request).await? {
         ControlResponse::Ok { .. } => Ok(()),
         other => Err(unexpected(other)),
+    }
+}
+
+/// Start the daemon state pump when it is not already running. Only
+/// daemon-touching endpoints call this; opening a browser WebSocket does not.
+fn trigger_pump(state: &AppState) {
+    if let Some(generation) = state.events.start_pump() {
+        events::spawn_pump(state.daemon.clone(), state.events.clone(), generation);
     }
 }
 
@@ -282,7 +366,23 @@ async fn login(
     {
         return Err(ApiError::BadRequest("origin not allowed".into()));
     }
+    {
+        let mut limiter = state
+            .login_limiter
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if limiter.is_limited() {
+            return Err(ApiError::TooManyRequests(
+                "too many failed login attempts; try again later".into(),
+            ));
+        }
+    }
     if !constant_time_eq(body.token.expose(), &state.startup_token) {
+        state
+            .login_limiter
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record_failure();
         return Err(ApiError::Unauthorized("invalid startup token".into()));
     }
     let session = auth::generate_token();
@@ -353,6 +453,9 @@ async fn get_system(State(state): State<AppState>) -> Result<Json<serde_json::Va
         ControlResponse::System { info, .. } => info,
         other => return Err(unexpected(other)),
     };
+    if info.state != ConnectionState::Idle || info.cleanup_pending {
+        trigger_pump(&state);
+    }
     let (vault_locked, vault_expires_in_seconds) = {
         let mut cache = vault_lock(&state);
         (cache.is_locked(), cache.expires_in_seconds())
@@ -389,6 +492,7 @@ async fn unlock_vault(
     State(state): State<AppState>,
     Json(body): Json<UnlockBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let start_generation = vault_lock(&state).generation();
     let info = fetch_vault_info(&state).await?;
     let initialized = info.initialized;
     let password = body.password;
@@ -430,7 +534,13 @@ async fn unlock_vault(
     }
     let generation = {
         let mut cache = vault_lock(&state);
-        cache.unlock(key, Instant::now())
+        cache
+            .unlock_if_generation(start_generation, key, Instant::now())
+            .ok_or_else(|| {
+                ApiError::Conflict(
+                    "vault was locked while unlocking; retry the unlock if still needed".into(),
+                )
+            })?
     };
     let cache = Arc::clone(&state.vault);
     tokio::spawn(async move {
@@ -592,8 +702,8 @@ async fn delete_profile(
     } else {
         None
     };
-    if let Some(key) = cleanup_key
-        && let Err(error) = expect_ok(
+    if let Some(key) = cleanup_key {
+        expect_ok(
             &state,
             ControlRequest::DeleteSavedPassword {
                 protocol_version: PROTOCOL_VERSION,
@@ -601,11 +711,7 @@ async fn delete_profile(
                 vault_key: SecretString::new(key.as_str().to_owned()),
             },
         )
-        .await
-    {
-        return Err(ApiError::Upstream(format!(
-            "failed to delete saved password before deleting profile: {error:?}"
-        )));
+        .await?;
     }
     profiles.remove(position);
     expect_ok(
@@ -665,7 +771,12 @@ async fn get_connection(State(state): State<AppState>) -> Result<Json<Connection
         })
         .await?
     {
-        ControlResponse::Connection { info, .. } => Ok(Json(info)),
+        ControlResponse::Connection { info, .. } => {
+            if info.state != ConnectionState::Idle {
+                trigger_pump(&state);
+            }
+            Ok(Json(info))
+        }
         other => Err(unexpected(other)),
     }
 }
@@ -693,9 +804,17 @@ async fn connect(
         },
         None => {
             if !profile.remember_password {
-                return Err(ApiError::BadRequest(
-                    "profile does not remember its password".into(),
-                ));
+                return Err(ApiError::Conflict(format!(
+                    "profile {:?} does not remember its password; provide a password",
+                    profile.name
+                )));
+            }
+            let saved = fetch_vault_info(&state).await?.saved_profile_ids;
+            if !saved.contains(&profile.id) {
+                return Err(ApiError::Conflict(format!(
+                    "profile {:?} has no saved password; provide a password or save one first",
+                    profile.name
+                )));
             }
             let key = current_vault_key(&state)?;
             ControlRequest::ConnectProfile {
@@ -706,8 +825,21 @@ async fn connect(
             }
         }
     };
-    expect_ok(&state, request).await?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    let (hold, generation) = state.events.begin_connect();
+    if let Some(generation) = generation {
+        events::spawn_pump(state.daemon.clone(), state.events.clone(), generation);
+    }
+    match expect_ok(&state, request).await {
+        Ok(()) => {
+            hold.succeed();
+            trigger_pump(&state);
+            Ok(Json(serde_json::json!({ "ok": true })))
+        }
+        Err(error) => {
+            hold.fail();
+            Err(error)
+        }
+    }
 }
 
 async fn disconnect(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
@@ -718,6 +850,7 @@ async fn disconnect(State(state): State<AppState>) -> Result<Json<serde_json::Va
         },
     )
     .await?;
+    trigger_pump(&state);
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -895,6 +1028,65 @@ async fn stream_logs(mut socket: WebSocket, state: AppState) {
     }
 }
 
+async fn get_events(State(state): State<AppState>, request: Request) -> Response {
+    if !is_websocket_request(request.headers()) {
+        return ApiError::BadRequest("websocket upgrade required".into()).into_response();
+    }
+    let (mut parts, _body) = request.into_parts();
+    match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+        Ok(upgrade) => upgrade
+            .on_upgrade(move |socket| stream_events(socket, state))
+            .into_response(),
+        Err(rejection) => rejection.into_response(),
+    }
+}
+
+/// Forward hub snapshots to one browser. Opening this socket never contacts
+/// the daemon; with no pump running it stays open and waits for later events.
+async fn stream_events(mut socket: WebSocket, state: AppState) {
+    // Subscribe before reading the cache so an event published in between is
+    // at worst delivered twice, never lost.
+    let mut receiver = state.events.subscribe();
+    if let Some(snapshot) = state.events.snapshot() {
+        let Ok(text) = serde_json::to_string(&snapshot) else {
+            return;
+        };
+        if socket.send(Message::Text(text.into())).await.is_err() {
+            return;
+        }
+    }
+    loop {
+        tokio::select! {
+            event = receiver.recv() => match event {
+                Ok(event) => {
+                    let Ok(text) = serde_json::to_string(&event) else {
+                        continue;
+                    };
+                    if socket.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let Some(snapshot) = state.events.snapshot() else {
+                        continue;
+                    };
+                    let Ok(text) = serde_json::to_string(&snapshot) else {
+                        continue;
+                    };
+                    if socket.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
+            message = socket.recv() => match message {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                _ => {}
+            },
+        }
+    }
+}
+
 async fn static_handler(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     if path == "api" || path.starts_with("api/") {
@@ -951,8 +1143,10 @@ pub fn state_for_test(daemon: DaemonClient, port: u16, token: String) -> AppStat
         port,
         startup_token: Arc::new(token),
         vault: Arc::new(Mutex::new(VaultCache::new())),
-        sessions: Arc::new(Mutex::new(HashSet::new())),
+        sessions: Arc::new(Mutex::new(SessionStore::new())),
+        login_limiter: Arc::new(Mutex::new(LoginLimiter::new())),
         edit_lock: Arc::new(tokio::sync::Mutex::new(())),
+        events: EventHub::new(),
     }
 }
 
@@ -960,12 +1154,13 @@ pub fn state_for_test(daemon: DaemonClient, port: u16, token: String) -> AppStat
 mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
 
     use axum::body::{Body, to_bytes};
     use axum::http::{Method, Request as HttpRequest, header};
-    use splitun_protocol::ConnectionState;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixListener;
+    use splitun_protocol::{ConnectionState, DaemonState};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream, UnixListener};
     use tower::ServiceExt;
 
     use super::*;
@@ -1163,6 +1358,611 @@ mod tests {
         assert_eq!(json["state"], "idle");
         assert_eq!(json["kill_switch"], true);
         assert_eq!(json["vault_locked"], true);
+        daemon.await.unwrap();
+        let _ = std::fs::remove_file(&socket);
+    }
+
+    fn authorized(method: Method, uri: &str, port: u16) -> axum::http::request::Builder {
+        request(method, uri, port).header(header::AUTHORIZATION, "Bearer test-token")
+    }
+
+    async fn json_response(response: Response) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    async fn spawn_daemon_script(
+        socket: PathBuf,
+        responses: Vec<ControlResponse>,
+    ) -> tokio::task::JoinHandle<()> {
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            for response in responses {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let mut stream = reader.into_inner();
+                let mut bytes = serde_json::to_vec(&response).unwrap();
+                bytes.push(b'\n');
+                stream.write_all(&bytes).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+        })
+    }
+
+    fn sample_profile(remember_password: bool) -> Profile {
+        Profile {
+            id: "p1".into(),
+            name: "work".into(),
+            server_url: "https://vpn.example.com".into(),
+            username: "alice".into(),
+            remember_password,
+        }
+    }
+
+    fn sample_vault_info(saved_profile_ids: Vec<String>) -> VaultInfo {
+        VaultInfo {
+            salt: "MDEyMzQ1Njc4OWFiY2RlZg==".into(),
+            m_cost_kib: 8,
+            t_cost: 1,
+            p_cost: 1,
+            initialized: true,
+            has_secrets: !saved_profile_ids.is_empty(),
+            saved_profile_ids,
+        }
+    }
+
+    fn sample_state_snapshot(connection: ConnectionState) -> DaemonState {
+        DaemonState {
+            connection: ConnectionInfo {
+                state: connection,
+                profile_id: None,
+                server_url: None,
+                username: None,
+            },
+            kill_switch: false,
+            cleanup_pending: false,
+            cleanup_errors: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_preconditions_return_conflict() {
+        let port = 8787;
+
+        // A profile that does not remember its password needs an explicit one.
+        let socket = temp_socket("connect-remember");
+        let daemon = spawn_daemon_script(
+            socket.clone(),
+            vec![ControlResponse::profiles(vec![sample_profile(false)])],
+        )
+        .await;
+        let app = build_router(state_for_test(
+            DaemonClient::new(socket.clone()),
+            port,
+            "test-token".into(),
+        ));
+        let response = app
+            .oneshot(
+                authorized(Method::POST, "/api/v1/connection", port)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"profile_id":"p1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, json) = json_response(response).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap()
+                .contains("does not remember its password")
+        );
+        daemon.await.unwrap();
+        let _ = std::fs::remove_file(&socket);
+
+        // Remembering a password is not enough when the vault has no saved one.
+        let socket = temp_socket("connect-saved");
+        let daemon = spawn_daemon_script(
+            socket.clone(),
+            vec![
+                ControlResponse::profiles(vec![sample_profile(true)]),
+                ControlResponse::vault_info(sample_vault_info(Vec::new())),
+            ],
+        )
+        .await;
+        let app = build_router(state_for_test(
+            DaemonClient::new(socket.clone()),
+            port,
+            "test-token".into(),
+        ));
+        let response = app
+            .oneshot(
+                authorized(Method::POST, "/api/v1/connection", port)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"profile_id":"p1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, json) = json_response(response).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap()
+                .contains("has no saved password")
+        );
+        daemon.await.unwrap();
+        let _ = std::fs::remove_file(&socket);
+
+        // A saved password still requires an unlocked vault.
+        let socket = temp_socket("connect-locked");
+        let daemon = spawn_daemon_script(
+            socket.clone(),
+            vec![
+                ControlResponse::profiles(vec![sample_profile(true)]),
+                ControlResponse::vault_info(sample_vault_info(vec!["p1".into()])),
+            ],
+        )
+        .await;
+        let app = build_router(state_for_test(
+            DaemonClient::new(socket.clone()),
+            port,
+            "test-token".into(),
+        ));
+        let response = app
+            .oneshot(
+                authorized(Method::POST, "/api/v1/connection", port)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"profile_id":"p1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, json) = json_response(response).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(json["error"].as_str().unwrap().contains("vault is locked"));
+        daemon.await.unwrap();
+        let _ = std::fs::remove_file(&socket);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_profile_does_not_expose_the_error_debug_format() {
+        let port = 8787;
+        let socket = temp_socket("delete-cleanup");
+        let daemon = spawn_daemon_script(
+            socket.clone(),
+            vec![
+                ControlResponse::profiles(vec![sample_profile(true)]),
+                ControlResponse::vault_info(sample_vault_info(vec!["p1".into()])),
+                ControlResponse::error("denied by daemon"),
+            ],
+        )
+        .await;
+        let state = state_for_test(DaemonClient::new(socket.clone()), port, "test-token".into());
+        state
+            .vault
+            .lock()
+            .unwrap()
+            .unlock(Zeroizing::new("key".into()), Instant::now());
+        let app = build_router(state);
+        let response = app
+            .oneshot(
+                authorized(Method::DELETE, "/api/v1/profiles/p1", port)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, json) = json_response(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json["error"], "denied by daemon");
+        assert!(!json.to_string().contains("Rejected("));
+        daemon.await.unwrap();
+        let _ = std::fs::remove_file(&socket);
+    }
+
+    #[tokio::test]
+    async fn unlock_caches_the_key_when_nobody_locks_concurrently() {
+        let port = 8787;
+        let socket = temp_socket("unlock-ok");
+        let daemon = spawn_daemon_script(
+            socket.clone(),
+            vec![
+                ControlResponse::vault_info(sample_vault_info(Vec::new())),
+                ControlResponse::ok(),
+            ],
+        )
+        .await;
+        let state = state_for_test(DaemonClient::new(socket.clone()), port, "test-token".into());
+        let app = build_router(state.clone());
+        let response = app
+            .oneshot(
+                authorized(Method::POST, "/api/v1/vault/unlock", port)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"master"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, json) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["locked"], false);
+        assert!(!state.vault.lock().unwrap().is_locked());
+        daemon.await.unwrap();
+        let _ = std::fs::remove_file(&socket);
+    }
+
+    #[tokio::test]
+    async fn explicit_lock_wins_over_an_in_flight_unlock_request() {
+        let port = 8787;
+        let socket = temp_socket("unlock-race");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (verify_started_tx, verify_started_rx) = tokio::sync::oneshot::channel();
+        let (release_verify_tx, release_verify_rx) = tokio::sync::oneshot::channel();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let request: ControlRequest = serde_json::from_str(&line).unwrap();
+            assert!(matches!(request, ControlRequest::GetVaultInfo { .. }));
+            let mut stream = reader.into_inner();
+            let mut bytes =
+                serde_json::to_vec(&ControlResponse::vault_info(sample_vault_info(Vec::new())))
+                    .unwrap();
+            bytes.push(b'\n');
+            stream.write_all(&bytes).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let request: ControlRequest = serde_json::from_str(&line).unwrap();
+            assert!(matches!(request, ControlRequest::VerifyVaultKey { .. }));
+            let _ = verify_started_tx.send(());
+            let _ = release_verify_rx.await;
+            let mut stream = reader.into_inner();
+            let mut bytes = serde_json::to_vec(&ControlResponse::ok()).unwrap();
+            bytes.push(b'\n');
+            stream.write_all(&bytes).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let state = state_for_test(DaemonClient::new(socket.clone()), port, "test-token".into());
+        let app = build_router(state.clone());
+        let unlock_app = app.clone();
+        let unlock = tokio::spawn(async move {
+            unlock_app
+                .oneshot(
+                    authorized(Method::POST, "/api/v1/vault/unlock", port)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"password":"master"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        verify_started_rx.await.unwrap();
+        let lock = app
+            .oneshot(
+                authorized(Method::POST, "/api/v1/vault/lock", port)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lock.status(), StatusCode::OK);
+        release_verify_tx.send(()).unwrap();
+
+        let response = unlock.await.unwrap();
+        let (status, json) = json_response(response).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap()
+                .contains("locked while unlocking")
+        );
+        assert!(state.vault.lock().unwrap().is_locked());
+        daemon.await.unwrap();
+        let _ = std::fs::remove_file(&socket);
+    }
+
+    #[tokio::test]
+    async fn security_headers_and_uniform_error_envelope() {
+        let port = 8787;
+        let app = build_router(state(port));
+
+        let response = app
+            .clone()
+            .oneshot(request(Method::GET, "/", port).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+        assert!(
+            response
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("default-src 'self'")
+        );
+
+        let response = app
+            .oneshot(
+                request(Method::POST, "/api/v1/login", port)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("application/json")
+        );
+        let (_, json) = json_response(response).await;
+        assert!(
+            json["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_logins_are_rate_limited() {
+        let port = 8787;
+        let app = build_router(state(port));
+        for _ in 0..crate::auth::MAX_LOGIN_FAILURES {
+            let response = app
+                .clone()
+                .oneshot(
+                    request(Method::POST, "/api/v1/login", port)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"token":"wrong"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let response = app
+            .oneshot(
+                request(Method::POST, "/api/v1/login", port)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"token":"test-token"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn events_endpoint_requires_authentication_and_a_websocket_upgrade() {
+        let port = 8787;
+        let app = build_router(state(port));
+        let response = app
+            .clone()
+            .oneshot(
+                request(Method::GET, "/api/v1/events", port)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .oneshot(
+                authorized(Method::GET, "/api/v1/events", port)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, json) = json_response(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json["error"], "websocket upgrade required");
+    }
+
+    async fn open_events_websocket(port: u16) -> TcpStream {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let request = format!(
+            "GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: Bearer test-token\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            stream.read_exact(&mut byte).await.unwrap();
+            head.push(byte[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = String::from_utf8(head).unwrap();
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        stream
+    }
+
+    async fn read_websocket_text(stream: &mut TcpStream) -> String {
+        let mut header = [0u8; 2];
+        stream.read_exact(&mut header).await.unwrap();
+        assert_eq!(header[0] & 0x0f, 0x1, "expected a text frame");
+        assert_eq!(header[1] & 0x80, 0, "server frames are not masked");
+        let mut length = usize::from(header[1] & 0x7f);
+        if length == 126 {
+            let mut extended = [0u8; 2];
+            stream.read_exact(&mut extended).await.unwrap();
+            length = usize::from(u16::from_be_bytes(extended));
+        } else if length == 127 {
+            let mut extended = [0u8; 8];
+            stream.read_exact(&mut extended).await.unwrap();
+            length = u64::from_be_bytes(extended) as usize;
+        }
+        let mut payload = vec![0u8; length];
+        stream.read_exact(&mut payload).await.unwrap();
+        String::from_utf8(payload).unwrap()
+    }
+
+    #[tokio::test]
+    async fn events_websocket_streams_snapshots_without_waking_the_daemon() {
+        let port_socket = temp_socket("events");
+        let _ = std::fs::remove_file(&port_socket);
+        let daemon_listener = UnixListener::bind(&port_socket).unwrap();
+        let tcp = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let state = state_for_test(
+            DaemonClient::new(port_socket.clone()),
+            port,
+            "test-token".into(),
+        );
+        let hub = state.events.clone();
+        let app = build_router(state);
+        let server = tokio::spawn(async move {
+            axum::serve(tcp, app).await.unwrap();
+        });
+
+        let first = sample_state_snapshot(ConnectionState::Connected);
+        hub.publish(first.clone());
+        let mut stream = open_events_websocket(port).await;
+        let text = tokio::time::timeout(Duration::from_secs(2), read_websocket_text(&mut stream))
+            .await
+            .unwrap();
+        assert_eq!(serde_json::from_str::<DaemonState>(&text).unwrap(), first);
+
+        let mut second_stream = open_events_websocket(port).await;
+        let text = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_websocket_text(&mut second_stream),
+        )
+        .await
+        .unwrap();
+        assert_eq!(serde_json::from_str::<DaemonState>(&text).unwrap(), first);
+
+        let second = sample_state_snapshot(ConnectionState::Idle);
+        hub.publish(second.clone());
+        let text = tokio::time::timeout(Duration::from_secs(2), read_websocket_text(&mut stream))
+            .await
+            .unwrap();
+        assert_eq!(serde_json::from_str::<DaemonState>(&text).unwrap(), second);
+        let text = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_websocket_text(&mut second_stream),
+        )
+        .await
+        .unwrap();
+        assert_eq!(serde_json::from_str::<DaemonState>(&text).unwrap(), second);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), daemon_listener.accept())
+                .await
+                .is_err(),
+            "opening the events WebSocket must not contact the daemon"
+        );
+        server.abort();
+        let _ = std::fs::remove_file(&port_socket);
+    }
+
+    #[tokio::test]
+    async fn get_system_starts_the_state_pump_for_a_non_idle_daemon() {
+        let port = 8787;
+        let socket = temp_socket("system-pump");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let request: ControlRequest = serde_json::from_str(&line).unwrap();
+            assert!(matches!(request, ControlRequest::GetSystem { .. }));
+            let mut stream = reader.into_inner();
+            let mut bytes = serde_json::to_vec(&ControlResponse::system(SystemInfo {
+                state: ConnectionState::Connected,
+                kill_switch: true,
+                cleanup_pending: false,
+                cleanup_errors: Vec::new(),
+            }))
+            .unwrap();
+            bytes.push(b'\n');
+            stream.write_all(&bytes).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let request: ControlRequest = serde_json::from_str(&line).unwrap();
+            assert!(matches!(request, ControlRequest::SubscribeState { .. }));
+            let mut stream = reader.into_inner();
+            for response in [
+                ControlResponse::ok(),
+                ControlResponse::state(sample_state_snapshot(ConnectionState::Connected)),
+            ] {
+                let mut bytes = serde_json::to_vec(&response).unwrap();
+                bytes.push(b'\n');
+                stream.write_all(&bytes).await.unwrap();
+            }
+            stream.flush().await.unwrap();
+        });
+
+        let state = state_for_test(DaemonClient::new(socket.clone()), port, "test-token".into());
+        let hub = state.events.clone();
+        let app = build_router(state);
+        let response = app
+            .oneshot(
+                authorized(Method::GET, "/api/v1/system", port)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(state) = hub.snapshot()
+                && state.connection.state == ConnectionState::Connected
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pump did not publish"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         daemon.await.unwrap();
         let _ = std::fs::remove_file(&socket);
     }

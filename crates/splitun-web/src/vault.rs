@@ -62,6 +62,26 @@ impl VaultCache {
         self.generation
     }
 
+    /// Current cache generation, bumped by every unlock, lock and expiry.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Cache `key` only if no lock, expiry or newer unlock changed the cache
+    /// since `expected_generation` was captured. A concurrent explicit lock
+    /// must win over an unlock that was already verifying its password.
+    pub fn unlock_if_generation(
+        &mut self,
+        expected_generation: u64,
+        key: VaultKey,
+        now: Instant,
+    ) -> Option<u64> {
+        if self.generation != expected_generation {
+            return None;
+        }
+        Some(self.unlock(key, now))
+    }
+
     pub fn lock(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.key = None;
@@ -84,6 +104,7 @@ impl VaultCache {
     /// scheduled for an earlier unlock must not clear a newer unlock.
     pub fn clear_if_generation(&mut self, generation: u64) {
         if self.generation == generation {
+            self.generation = self.generation.wrapping_add(1);
             self.key = None;
             self.expires_at = None;
         }
@@ -134,6 +155,38 @@ mod tests {
         assert!(cache.key().is_none());
         cache.clear_if_generation(generation);
         assert!(cache.is_locked());
+    }
+
+    #[test]
+    fn explicit_lock_wins_over_an_in_flight_unlock() {
+        let mut cache = VaultCache::new();
+        cache.lock();
+        let generation = cache.generation();
+        // An unlock that started at `generation` finishes verifying only after
+        // the user explicitly locked the vault; its key must not be cached.
+        cache.lock();
+        assert!(
+            cache
+                .unlock_if_generation(
+                    generation,
+                    Zeroizing::new("stale-key".into()),
+                    Instant::now()
+                )
+                .is_none()
+        );
+        assert!(cache.is_locked());
+
+        let generation = cache.generation();
+        assert!(
+            cache
+                .unlock_if_generation(
+                    generation,
+                    Zeroizing::new("fresh-key".into()),
+                    Instant::now()
+                )
+                .is_some()
+        );
+        assert!(!cache.is_locked());
     }
 
     #[test]

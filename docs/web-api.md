@@ -21,12 +21,24 @@ SplitTun Web UI: http://127.0.0.1:8787/?token=<token>
 - 400：请求或 daemon 校验失败
 - 404：资源不存在
 - 409：Vault 未解锁或状态冲突
+- 429：登录失败次数过多（限速）
 - 502/503：daemon 不可用
+
+所有 4xx/5xx 响应（包括 JSON 解析失败、405 等框架产生的错误）都使用上述错误
+包络。API 响应带 `Cache-Control: no-store`；静态资源带 `X-Content-Type-Options:
+nosniff` 与 CSP（禁止内联脚本、外网资源）。
 
 ## 认证 / 会话
 
 - `POST /api/v1/login`，body `{"token":"..."}` → `{"ok":true}`，并设置 cookie。
 - `POST /api/v1/logout`（需认证/会话）→ `{"ok":true}`，清除当前会话 cookie。
+
+每个会话自登录起绝对有效 12 小时，Web 最多保留 64 个会话（满了淘汰最旧会话）；
+进程重启后全部失效。启动时的固定 token（`--token` / `SPLITUN_WEB_TOKEN`）至少
+32 个字符且至少包含 16 种不同字符，否则 `splitun-web` 拒绝启动；不指定时随机
+生成 32 字节 token。登录失败在 60 秒窗口内累计 10 次后，`POST /api/v1/login`
+返回 429，窗口过后自动恢复。
+
 - `GET /api/v1/system`（需要认证）→
   ```json
   {
@@ -54,6 +66,8 @@ daemon 不缓存密钥，Web 仅在需要时通过 UDS 单次传递。首次使�
   `{"locked":false,"expires_in_seconds":300}`；密钥错误返回 400；尚未初始化且
   `create` 不为 true 时返回 409。`create=true` 只在未初始化时设置主密码并解锁。
   `password` 不落盘、不写日志。
+  解锁开始时记录当前 Vault generation；若验证期间用户显式锁定（或缓存被其他
+  解锁/过期改变），本次解锁返回 409 且不把密钥写入缓存。
 - `POST /api/v1/vault/lock` → `{"locked":true}`
 
 ## Profiles（VPN 配置）
@@ -82,7 +96,7 @@ Web 会同步清理已保存密码；Vault 锁定时返回 409。
 - `POST /api/v1/connection`，body `{"profile_id":"p1","password":"可选"}`：
   - 提供 `password` 时直接本次使用，不落盘；
   - 未提供时要求 profile 的 `remember_password=true`、存在已保存密码且 Vault
-    已解锁（否则 409），由 daemon 解密。
+    已解锁，任一条件不满足都返回 409（不是 400），由 daemon 解密。
   - 请求会等待 daemon 返回连接结果（认证可能耗时），成功后返回
     `{"ok":true}`；失败返回 400 及错误信息。
 - `DELETE /api/v1/connection` → `{"ok":true}` 或 400（清理失败错误信息）。
@@ -129,6 +143,32 @@ priority 排序显示，并提供上移/下移（交换相邻 priority）。
   ```
   页面空闲（无 VPN 会话）时 daemon 可能退出，WebSocket 随之关闭；前端不得
   空闲轮询 daemon，只能由用户操作触发刷新。
+
+## 状态事件（WebSocket）
+
+- `GET /api/v1/events`（WebSocket Upgrade，需要认证；与日志流一样受 Origin/Host
+  校验保护）→ 每个文本帧是一条 `DaemonState` JSON：
+  ```json
+  {
+    "connection": {
+      "state": "idle|connecting|connected|reconnecting|disconnecting",
+      "profile_id": null,
+      "server_url": null,
+      "username": null
+    },
+    "kill_switch": false,
+    "cleanup_pending": false,
+    "cleanup_errors": []
+  }
+  ```
+  非 WebSocket 请求返回 400 及 `{"error":"websocket upgrade required"}`。
+- Web 进程内只有一个状态泵订阅 daemon 的 `SubscribeState`：`connect`、`get_system`
+  和 `get_connection` 在 daemon 非 idle（或 connect 进行中）时启动/保持该订阅，
+  并把每次状态变化（同值不重复）广播给所有打开的 WebSocket。连接打开时先发送
+  缓存的最新快照（若存在），随后转发后续事件。
+- 空闲时打开或保持 `/api/v1/events` 不会唤醒 daemon；没有状态泵时 WebSocket
+  保持打开并等待后续事件。daemon 回到 idle 且没有 `cleanup_pending` 后，Web 关闭
+  对 daemon 的订阅，让空闲 daemon 可以正常退出（订阅不会改变空闲退出语义）。
 
 ## 前端页面要求
 

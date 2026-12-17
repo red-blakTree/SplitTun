@@ -1,5 +1,8 @@
 //! Startup token generation, Host/Origin validation and request authorization.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::header::{self, HeaderMap};
@@ -13,6 +16,113 @@ use rand::RngCore;
 use crate::server::AppState;
 
 pub const SESSION_COOKIE: &str = "splitun_session";
+/// Absolute lifetime of a browser session from login.
+pub const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+/// Upper bound on live sessions; the oldest session is evicted when full.
+pub const MAX_SESSIONS: usize = 64;
+/// Failed login attempts allowed per window before login is rate limited.
+pub const MAX_LOGIN_FAILURES: usize = 10;
+pub const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+/// A caller-provided startup token must carry at least this much surface:
+/// 32 characters drawn from at least 16 distinct symbols.
+pub const MIN_STARTUP_TOKEN_LEN: usize = 32;
+pub const MIN_STARTUP_TOKEN_SYMBOLS: usize = 16;
+
+/// The startup token must be long and varied enough that guessing is not
+/// practical; a fixed token with 128 bits of entropy from base64/hex passes.
+pub fn startup_token_is_strong(token: &str) -> bool {
+    if token.chars().count() < MIN_STARTUP_TOKEN_LEN {
+        return false;
+    }
+    let symbols: HashSet<char> = token.chars().collect();
+    symbols.len() >= MIN_STARTUP_TOKEN_SYMBOLS
+}
+
+/// In-memory browser sessions with an absolute TTL and a hard capacity cap.
+#[derive(Default)]
+pub struct SessionStore {
+    issued: HashMap<String, Instant>,
+}
+
+impl SessionStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, token: String) {
+        self.insert_at(token, Instant::now());
+    }
+
+    fn insert_at(&mut self, token: String, now: Instant) {
+        self.issued
+            .retain(|_, issued| now.saturating_duration_since(*issued) < SESSION_TTL);
+        self.issued.remove(&token);
+        if self.issued.len() >= MAX_SESSIONS
+            && let Some(oldest) = self
+                .issued
+                .iter()
+                .min_by_key(|(_, issued)| **issued)
+                .map(|(token, _)| token.clone())
+        {
+            self.issued.remove(&oldest);
+        }
+        self.issued.insert(token, now);
+    }
+
+    pub fn remove(&mut self, token: &str) {
+        self.issued.remove(token);
+    }
+
+    pub fn contains(&mut self, token: &str) -> bool {
+        self.contains_at(token, Instant::now())
+    }
+
+    fn contains_at(&mut self, token: &str, now: Instant) -> bool {
+        self.issued
+            .retain(|_, issued| now.saturating_duration_since(*issued) < SESSION_TTL);
+        self.issued.contains_key(token)
+    }
+}
+
+/// Sliding window of recent failed login attempts.
+#[derive(Default)]
+pub struct LoginLimiter {
+    failures: VecDeque<Instant>,
+}
+
+impl LoginLimiter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_limited(&mut self) -> bool {
+        self.is_limited_at(Instant::now())
+    }
+
+    fn is_limited_at(&mut self, now: Instant) -> bool {
+        self.prune(now);
+        self.failures.len() >= MAX_LOGIN_FAILURES
+    }
+
+    pub fn record_failure(&mut self) {
+        self.record_failure_at(Instant::now());
+    }
+
+    fn record_failure_at(&mut self, now: Instant) {
+        self.prune(now);
+        self.failures.push_back(now);
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(oldest) = self.failures.front() {
+            if now.saturating_duration_since(*oldest) >= LOGIN_FAILURE_WINDOW {
+                self.failures.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
 
 pub fn generate_token() -> String {
     let mut bytes = [0u8; 32];
@@ -195,5 +305,49 @@ mod tests {
             header::HeaderValue::from_static("Basic abc"),
         );
         assert_eq!(bearer_token(&headers), None);
+    }
+
+    #[test]
+    fn sessions_expire_after_ttl_and_are_capped() {
+        let now = Instant::now();
+        let mut store = SessionStore::new();
+        store.insert_at("old".into(), now);
+        assert!(store.contains_at("old", now + SESSION_TTL - Duration::from_secs(1)));
+        assert!(!store.contains_at("old", now + SESSION_TTL));
+
+        let mut store = SessionStore::new();
+        for index in 0..MAX_SESSIONS {
+            store.insert_at(
+                format!("session-{index}"),
+                now + Duration::from_millis(index as u64),
+            );
+        }
+        let newest = now + Duration::from_millis(MAX_SESSIONS as u64);
+        store.insert_at("extra".into(), newest);
+        assert!(!store.contains_at("session-0", newest + Duration::from_millis(1)));
+        assert!(store.contains_at("extra", newest + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn failed_logins_are_rate_limited_and_recover_after_the_window() {
+        let now = Instant::now();
+        let mut limiter = LoginLimiter::new();
+        for attempt in 0..MAX_LOGIN_FAILURES {
+            let at = now + Duration::from_secs(attempt as u64);
+            assert!(!limiter.is_limited_at(at));
+            limiter.record_failure_at(at);
+        }
+        let blocked_at = now + Duration::from_secs(MAX_LOGIN_FAILURES as u64);
+        assert!(limiter.is_limited_at(blocked_at));
+        assert!(!limiter.is_limited_at(blocked_at + LOGIN_FAILURE_WINDOW + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn fixed_startup_tokens_need_length_and_symbol_diversity() {
+        assert!(!startup_token_is_strong("test-token"));
+        assert!(!startup_token_is_strong(&"a".repeat(64)));
+        assert!(!startup_token_is_strong("short-but-distinct-0123456789"));
+        assert!(startup_token_is_strong("0123456789abcdef0123456789abcdef"));
+        assert!(startup_token_is_strong(&generate_token()));
     }
 }

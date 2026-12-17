@@ -1,9 +1,9 @@
 mod auth;
 mod client;
+mod events;
 mod server;
 mod vault;
 
-use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -13,6 +13,7 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use client::{DEFAULT_SOCKET_PATH, DaemonClient};
+use events::EventHub;
 use server::AppState;
 use vault::VaultCache;
 
@@ -32,6 +33,11 @@ fn main() -> anyhow::Result<()> {
         );
     }
     let token = match args.token {
+        Some(token) if !auth::startup_token_is_strong(&token) && !token.is_empty() => bail!(
+            "--token is too weak: use at least {} characters from at least {} distinct symbols",
+            auth::MIN_STARTUP_TOKEN_LEN,
+            auth::MIN_STARTUP_TOKEN_SYMBOLS
+        ),
         Some(token) if !token.is_empty() => token,
         Some(_) => bail!("--token must not be empty"),
         None => auth::generate_token(),
@@ -57,8 +63,10 @@ async fn async_main(listen: SocketAddr, socket: PathBuf, token: String) -> anyho
         port,
         startup_token: Arc::new(token.clone()),
         vault: Arc::new(Mutex::new(VaultCache::new())),
-        sessions: Arc::new(Mutex::new(HashSet::new())),
+        sessions: Arc::new(Mutex::new(auth::SessionStore::new())),
+        login_limiter: Arc::new(Mutex::new(auth::LoginLimiter::new())),
         edit_lock: Arc::new(tokio::sync::Mutex::new(())),
+        events: EventHub::new(),
     };
     eprintln!(
         "SplitTun Web UI: http://127.0.0.1:{port}/?token={token}\n\
