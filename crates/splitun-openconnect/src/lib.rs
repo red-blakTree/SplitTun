@@ -31,6 +31,8 @@ unsafe extern "C" {
     fn splitun_oc_progress(privdata: *mut c_void, level: c_int, fmt: *const c_char, ...);
 }
 
+const MAX_AUTH_FORMS: u32 = 4;
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("invalid credential: {0}")]
@@ -171,6 +173,8 @@ struct CallbackContext {
     cancel: CancelHandle,
     error: RefCell<Option<Error>>,
     auth_attempts: Cell<u32>,
+    username_submitted: Cell<bool>,
+    password_submitted: Cell<bool>,
 }
 
 impl CallbackContext {
@@ -243,16 +247,22 @@ impl CallbackContext {
         }
         let attempts = self.auth_attempts.get() + 1;
         self.auth_attempts.set(attempts);
-        if attempts > 1 {
-            let detail = unsafe { cstr_option((*form).error) }
-                .unwrap_or_else(|| "server rejected the credentials".into());
-            return Err(Error::Callback(format!("authentication failed: {detail}")));
-        }
 
         let form = unsafe { &*form };
+        if let Some(detail) =
+            unsafe { cstr_option(form.error) }.filter(|detail| !detail.trim().is_empty())
+        {
+            return Err(Error::Callback(format!("authentication failed: {detail}")));
+        }
+        if attempts > MAX_AUTH_FORMS {
+            return Err(Error::Callback(format!(
+                "unsupported authentication form: server requested more than {MAX_AUTH_FORMS} forms"
+            )));
+        }
+
         let mut opt = form.opts;
-        let mut have_username = false;
-        let mut have_password = false;
+        let mut username_opt: Option<*mut ffi::oc_form_opt> = None;
+        let mut password_opt: Option<*mut ffi::oc_form_opt> = None;
 
         while !opt.is_null() {
             let current = unsafe { &*opt };
@@ -264,8 +274,7 @@ impl CallbackContext {
             match current.type_ as u32 {
                 ffi::OC_FORM_OPT_TEXT => {
                     if name == "username" {
-                        set_option_value(opt, &self.username)?;
-                        have_username = true;
+                        username_opt = Some(opt);
                     } else {
                         return Err(Error::Callback(format!(
                             "unsupported authentication form text field '{name}'"
@@ -274,9 +283,7 @@ impl CallbackContext {
                 }
                 ffi::OC_FORM_OPT_PASSWORD => {
                     if name == "password" {
-                        let password = self.password.borrow();
-                        set_option_value(opt, password.as_str())?;
-                        have_password = true;
+                        password_opt = Some(opt);
                     } else {
                         return Err(Error::Callback(format!(
                             "unsupported authentication form password field '{name}'"
@@ -326,10 +333,32 @@ impl CallbackContext {
             opt = current.next;
         }
 
-        if !have_username || !have_password {
+        if username_opt.is_none() && password_opt.is_none() {
             return Err(Error::Callback(
                 "unsupported authentication form: missing username or password field".into(),
             ));
+        }
+        // Some AnyConnect-compatible servers ask for username and password in
+        // separate forms. Filling either one present is fine, but never
+        // resubmit the same credential after the server asks again.
+        if password_opt.is_some() && self.password_submitted.get() {
+            return Err(Error::Callback(
+                "authentication failed: server requested the password again".into(),
+            ));
+        }
+        if username_opt.is_some() && password_opt.is_none() && self.username_submitted.get() {
+            return Err(Error::Callback(
+                "authentication failed: server requested the username again".into(),
+            ));
+        }
+        if let Some(opt) = username_opt {
+            set_option_value(opt, &self.username)?;
+            self.username_submitted.set(true);
+        }
+        if let Some(opt) = password_opt {
+            let password = self.password.borrow();
+            set_option_value(opt, password.as_str())?;
+            self.password_submitted.set(true);
         }
         Ok(())
     }
@@ -669,6 +698,8 @@ pub fn run(
         cancel: cancel.clone(),
         error: RefCell::new(None),
         auth_attempts: Cell::new(0),
+        username_submitted: Cell::new(false),
+        password_submitted: Cell::new(false),
         protect_socket_mark: config.protect_socket_mark,
         transport_addrs: RefCell::new(BTreeSet::new()),
     });
@@ -830,6 +861,8 @@ mod tests {
             cancel: CancelHandle::new(),
             error: RefCell::new(None),
             auth_attempts: Cell::new(0),
+            username_submitted: Cell::new(false),
+            password_submitted: Cell::new(false),
             protect_socket_mark: None,
             transport_addrs: RefCell::new(BTreeSet::new()),
         })
@@ -1018,11 +1051,96 @@ mod tests {
     }
 
     #[test]
-    fn rejects_second_auth_form_attempt() {
+    fn fills_username_then_password_in_separate_forms() {
+        let context = test_context();
+        let username_name = CString::new("username").unwrap();
+        let mut username = empty_option();
+        username.type_ = ffi::OC_FORM_OPT_TEXT as c_int;
+        username.name = username_name.as_ptr().cast_mut();
+        let mut form: ffi::oc_auth_form = unsafe { std::mem::zeroed() };
+        form.opts = &mut username;
+        context.process_auth_form(&mut form).unwrap();
+        unsafe {
+            assert_eq!(CStr::from_ptr(username._value).to_str().unwrap(), "alice");
+            libc::free(username._value.cast());
+        }
+
+        let password_name = CString::new("password").unwrap();
+        let mut password = empty_option();
+        password.type_ = ffi::OC_FORM_OPT_PASSWORD as c_int;
+        password.name = password_name.as_ptr().cast_mut();
+        let mut form: ffi::oc_auth_form = unsafe { std::mem::zeroed() };
+        form.opts = &mut password;
+        context.process_auth_form(&mut form).unwrap();
+        unsafe {
+            assert_eq!(CStr::from_ptr(password._value).to_str().unwrap(), "secret");
+            libc::free(password._value.cast());
+        }
+    }
+
+    #[test]
+    fn rejects_repeated_password_submission() {
+        let context = test_context();
+        let password_name = CString::new("password").unwrap();
+        let mut first = empty_option();
+        first.type_ = ffi::OC_FORM_OPT_PASSWORD as c_int;
+        first.name = password_name.as_ptr().cast_mut();
+        let mut form: ffi::oc_auth_form = unsafe { std::mem::zeroed() };
+        form.opts = &mut first;
+        context.process_auth_form(&mut form).unwrap();
+        unsafe {
+            libc::free(first._value.cast());
+        }
+
+        let mut second = empty_option();
+        second.type_ = ffi::OC_FORM_OPT_PASSWORD as c_int;
+        second.name = password_name.as_ptr().cast_mut();
+        let mut form: ffi::oc_auth_form = unsafe { std::mem::zeroed() };
+        form.opts = &mut second;
+        let error = context.process_auth_form(&mut form).unwrap_err();
+        assert!(error.to_string().contains("password again"), "{error}");
+        assert!(second._value.is_null());
+    }
+
+    #[test]
+    fn rejects_repeated_username_form() {
+        let context = test_context();
+        let username_name = CString::new("username").unwrap();
+        let mut first = empty_option();
+        first.type_ = ffi::OC_FORM_OPT_TEXT as c_int;
+        first.name = username_name.as_ptr().cast_mut();
+        let mut form: ffi::oc_auth_form = unsafe { std::mem::zeroed() };
+        form.opts = &mut first;
+        context.process_auth_form(&mut form).unwrap();
+        unsafe {
+            libc::free(first._value.cast());
+        }
+
+        let mut second = empty_option();
+        second.type_ = ffi::OC_FORM_OPT_TEXT as c_int;
+        second.name = username_name.as_ptr().cast_mut();
+        let mut form: ffi::oc_auth_form = unsafe { std::mem::zeroed() };
+        form.opts = &mut second;
+        let error = context.process_auth_form(&mut form).unwrap_err();
+        assert!(error.to_string().contains("username again"), "{error}");
+        assert!(second._value.is_null());
+    }
+
+    #[test]
+    fn reports_server_form_error() {
+        let context = test_context();
+        let message = CString::new("invalid credentials").unwrap();
+        let mut form: ffi::oc_auth_form = unsafe { std::mem::zeroed() };
+        form.error = message.as_ptr().cast_mut();
+        let error = context.process_auth_form(&mut form).unwrap_err();
+        assert!(error.to_string().contains("invalid credentials"), "{error}");
+    }
+
+    #[test]
+    fn rejects_form_without_credentials() {
         let context = test_context();
         let mut form: ffi::oc_auth_form = unsafe { std::mem::zeroed() };
 
-        assert!(context.process_auth_form(&mut form).is_err());
         assert!(context.process_auth_form(&mut form).is_err());
     }
 
