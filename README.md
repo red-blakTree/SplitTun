@@ -202,7 +202,7 @@ Web 必须能连接控制 socket（root、同 UID 或 `splitun` 组）。`splitu
 - **传输保护**：VPN 服务器主机名在认证前通过直连 DNS 解析，端点加入 nftables bypass；传输 socket 设置 `SO_MARK=0x54`，设置失败会终止当前会话（fail-closed）。依赖库使用代理时，传输端点按观察到的 socket 对端保护，不单独解析代理主机名。
 - **泄漏防护**：VPN 匹配的 IPv6 流量丢弃；CNAME 关联不会把 VPN 目标降级为直连；规则域名 AAAA 查询返回空答案；断线期间保持 Kill switch。
 - **解析器恢复**：备份和元数据持久化在 `/var/lib/splitun`，启动时从持久目录恢复并处理旧 `/run` 遗留状态；恢复时写入前后复核，不覆盖检测到的外部改写（仍存在极小的 rename 竞态窗口）。
-- **日志隐私**：日志只保留事件、状态与错误类别，不记录 VPN 服务器地址/主机名/IP、访问的域名与解析 IP、DNS 上游地址或凭据。libopenconnect 的原始进度日志不再输出；旧格式持久化日志在首次启动新版本时清空。systemd journal 中升级前的历史条目无法由程序改写。
+- **日志隐私**：daemon 日志只保留事件、状态与错误类别，不记录 VPN 服务器地址/主机名/IP、访问的域名与解析 IP、DNS 上游地址或 VPN 凭据。libopenconnect 的原始进度日志不再输出；旧格式持久化日志在首次启动新版本时清空。systemd journal 中升级前的历史条目无法由程序改写；`splitun-web` 的启动 token 仍按设计输出到其 stderr/journal 用于首次登录。
 
 密码与运行时权限细节见 [docs/outline.md](docs/outline.md) 的“凭据与安全”和“风险”章节。
 
