@@ -1,26 +1,27 @@
 # SplitTun Web API（M3）
 
 `splitun-web` 仅监听 `127.0.0.1:<port>`，页面与 API 共用该 origin。
-每次启动时会生成启动 token 并打印到 stderr：
+启动时会把访问地址打印到 stderr：
 
 ```
-SplitTun Web UI: http://127.0.0.1:8787/?token=<token>
+SplitTun Web UI: http://127.0.0.1:8787/
 ```
 
-浏览器打开该 URL 会用启动 token 换取随机会话并设置 HttpOnly、SameSite=Strict
-的 `splitun_session` cookie，然后跳转到 `/`。也可以在页面登录框输入 token（调用
-`POST /api/v1/login`，同样换取独立随机会话）。除 `POST /api/v1/login` 和静态页面外，所有 API
-都需要该会话 cookie，或 `Authorization: Bearer <启动 token>`。写操作还会校验
-`Origin` 与 `Host`（仅接受 `127.0.0.1:<port>` / `localhost:<port>`）。
+首次打开页面时设置 SplitTun 密码（`POST /api/v1/login` 且 `create=true`）；之后每次进入
+都需要在登录框输入 SplitTun 密码换取随机会话，并设置 HttpOnly、SameSite=Strict 的
+`splitun_session` cookie。除 `POST /api/v1/login`、`GET /api/v1/auth/status` 和静态页面外，
+所有 API 都需要该会话 cookie；会话有效性与解锁密钥绑定，密钥过期后返回 401。写操作与
+WebSocket 升级还会校验 `Origin` 与 `Host`（仅接受 `127.0.0.1:<port>` /
+`localhost:<port>`）。启动 token / Bearer 认证已移除。
 
 会话 cookie 只保存在 `splitun-web` 进程内存中，Web 重启后需重新登录。
 
 错误统一返回 `{"error":"..."}`：
 
-- 401：未认证
+- 401：未认证、SplitTun 密码错误、会话或解锁密钥已过期
 - 400：请求或 daemon 校验失败
 - 404：资源不存在
-- 409：Vault 未解锁或状态冲突
+- 409：SplitTun 密码尚未设置或状态冲突
 - 429：登录失败次数过多（限速）
 - 502/503：daemon 不可用
 
@@ -30,14 +31,22 @@ nosniff` 与 CSP（禁止内联脚本、外网资源）。
 
 ## 认证 / 会话
 
-- `POST /api/v1/login`，body `{"token":"..."}` → `{"ok":true}`，并设置 cookie。
-- `POST /api/v1/logout`（需认证/会话）→ `{"ok":true}`，清除当前会话 cookie。
+- `GET /api/v1/auth/status`（不需要会话）→ `{"initialized":bool}`，用于决定登录页显示
+  “设置 SplitTun 密码”还是“输入 SplitTun 密码”。
+- `POST /api/v1/login`，body `{"password":"...","create":false}` →
+  `{"ok":true,"expires_in_seconds":300}`，并设置 cookie。
+  - 尚未设置 SplitTun 密码时必须 `create=true` 且密码至少 8 个字符，否则返回 409/400；
+    `create=true` 只在未初始化时设置密码。
+  - 已初始化时校验密码，错误返回 401；密码不落盘、不写日志。
+  - 解锁开始时记录当前缓存 generation；验证期间若缓存被其他登录/过期改变，返回 409
+    且不写入密钥。
+- `POST /api/v1/logout`（需认证/会话）→ `{"ok":true}`，清除当前会话 cookie 并立即清零缓存密钥。
 
-每个会话自登录起绝对有效 12 小时，Web 最多保留 64 个会话（满了淘汰最旧会话）；
-进程重启后全部失效。启动时的固定 token（`--token` / `SPLITUN_WEB_TOKEN`）至少
-32 个字符且至少包含 16 种不同字符，否则 `splitun-web` 拒绝启动；不指定时随机
-生成 32 字节 token。登录失败在 60 秒窗口内累计 10 次后，`POST /api/v1/login`
-返回 429，窗口过后自动恢复。
+每个会话自登录起绝对有效 300 秒，与缓存解锁密钥同时失效；Web 最多保留 64 个会话
+（满了淘汰最旧会话）；进程重启后全部失效。登录失败在 60 秒窗口内累计 10 次后，
+`POST /api/v1/login` 返回 429，窗口过后自动恢复。
+
+登录成功后 Web 会立即用解锁密钥同步一次服务器列表（若有待保存的自动获取结果）。
 
 - `GET /api/v1/system`（需要认证）→
   ```json
@@ -48,27 +57,31 @@ nosniff` 与 CSP（禁止内联脚本、外网资源）。
     "cleanup_errors": [],
     "protocol_version": 1,
     "web_version": "0.1.0",
-    "vault_locked": true,
-    "vault_expires_in_seconds": null,
+    "vault_locked": false,
+    "vault_expires_in_seconds": 300,
     "daemon_socket": "/run/splitun/control.sock"
   }
   ```
 
-## Vault（主密码 / 记住密码）
+## SplitTun 密码 / 加密数据
 
 派生密钥（Argon2id，参数取自 daemon 返回的 vault 元数据）只保存在
-`splitun-web` 内存中，自解锁成功起绝对 300 秒后清零；显式锁定立即清零。
-daemon 不缓存密钥，Web 仅在需要时通过 UDS 单次传递。首次使用必须先初始化主密码
-（`create=true`），初始化前任意密钥都不能解锁。
+`splitun-web` 内存中，自登录成功起绝对 300 秒后清零；退出登录立即清零。
+daemon 不缓存密钥，Web 仅在需要时通过 UDS 单次传递。SplitTun 密码同时用于登录与解密
+profile 的 `server_url`、`username`、已保存的 VPN 密码以及自动获取的服务器列表；
+`config.toml` 只保存 profile 的 `id`、`name`、`remember_password` 与规则。
+旧格式配置中的明文 `server_url`/`username` 在首次成功验证 SplitTun 密码时迁入密码库并从
+`config.toml` 清除；迁移前 Web 界面与 API 不提供读取这些数据的路径。
 
 - `GET /api/v1/vault` → `{"locked":bool,"expires_in_seconds":number|null,"initialized":bool,"has_secrets":bool,"saved_profile_ids":["p1"]}`
-- `POST /api/v1/vault/unlock`，body `{"password":"主密码","create":false}` →
-  `{"locked":false,"expires_in_seconds":300}`；密钥错误返回 400；尚未初始化且
-  `create` 不为 true 时返回 409。`create=true` 只在未初始化时设置主密码并解锁。
-  `password` 不落盘、不写日志。
-  解锁开始时记录当前 Vault generation；若验证期间用户显式锁定（或缓存被其他
-  解锁/过期改变），本次解锁返回 409 且不把密钥写入缓存。
-- `POST /api/v1/vault/lock` → `{"locked":true}`
+  （需要已登录会话；不再提供独立的解锁/锁定接口，登录即解锁、登出即锁定）
+
+## 服务器列表
+
+- `GET /api/v1/servers`（需要已登录会话）→
+  `{"servers":[{"host_name":"Office","host_address":"vpn.example.com"}]}`
+  读取时若 daemon 内存中有连接成功时自动解析、尚未保存的 `ServerList`，会先用当前
+  解锁密钥应用并加密保存，再返回保存后的列表。没有可用列表时返回空数组。
 
 ## Profiles（VPN 配置）
 
@@ -81,13 +94,14 @@ profile 字段：`id`（ASCII 字母/数字/`-`/`_`，最大 128）、`name`、`
   （`id` 可省略，由 Web 生成）→ 创建后的 profile 对象（含 `has_saved_password`）。
 - `PUT /api/v1/profiles/{id}`，body 同上 → 更新后的 profile 对象。
 - `DELETE /api/v1/profiles/{id}` → `{"ok":true}`；若该 profile 存有已保存密码且
-  Vault 未解锁，返回 409（先解锁再删除）。
+  加密数据读取失败则返回错误；正常登录会话中总是已解锁。
 - `POST /api/v1/profiles/{id}/password`，body `{"password":"..."}` → `{"ok":true}`。
-  要求 Vault 已解锁，否则 409；密码由 daemon 用解锁密钥加密后保存。
-- `DELETE /api/v1/profiles/{id}/password` → `{"ok":true}`；要求 Vault 已解锁。
+  密码由 daemon 用解锁密钥加密后保存。
+- `DELETE /api/v1/profiles/{id}/password` → `{"ok":true}`。
 
-关闭 `remember_password` 时，如果该 profile 存有已保存密码，Vault 必须已解锁，
-Web 会同步清理已保存密码；Vault 锁定时返回 409。
+关闭 `remember_password` 时，如果该 profile 存有已保存密码，Web 会同步清理已保存密码。
+所有 profile 请求都由 Web 附带当前解锁密钥，daemon 只在
+单次请求内解密 `server_url`/`username`。
 
 ## 连接
 
@@ -95,8 +109,8 @@ Web 会同步清理已保存密码；Vault 锁定时返回 409。
   `{"state":"idle","profile_id":null,"server_url":null,"username":null}`
 - `POST /api/v1/connection`，body `{"profile_id":"p1","password":"可选"}`：
   - 提供 `password` 时直接本次使用，不落盘；
-  - 未提供时要求 profile 的 `remember_password=true`、存在已保存密码且 Vault
-    已解锁，任一条件不满足都返回 409（不是 400），由 daemon 解密。
+  - 未提供时要求 profile 的 `remember_password=true` 且存在已保存密码，否则返回 409
+    （不是 400），由 daemon 解密；`server_url`/`username` 始终由 daemon 用当前解锁密钥解密。
   - 请求会等待 daemon 返回连接结果（认证可能耗时），成功后返回
     `{"ok":true}`；失败返回 400 及错误信息。
 - `DELETE /api/v1/connection` → `{"ok":true}` 或 400（清理失败错误信息）。
@@ -179,17 +193,18 @@ priority 排序显示，并提供上移/下移（交换相邻 priority）。
 
 1. 概览：连接状态、当前 profile、规则数量、DNS 接管/缓存摘要、最近日志。
 2. VPN 配置：profile 列表与新建/编辑/删除；`remember_password` 开关与
-   密码输入（密码只提交给 API，不写入 localStorage）；Vault 解锁/锁定
-   及绝对 300 秒倒计时；连接/断开按钮。
+   密码输入（密码只提交给 API，不写入 localStorage）；绝对 300 秒倒计时；
+   自动获取的服务器列表与一键新建 profile；连接/断开按钮。
 3. 分流规则：规则表格（priority、类型、匹配模式、动作、启用），新增/编辑/
    删除、上移/下移（交换相邻 priority）、启用开关。
 4. 应用选择：展示 `/api/v1/apps` 的运行应用及一键创建 `app` 规则；展示并
    管理已有的 app 规则。
 5. 日志：历史日志（REST） + WebSocket 实时追加、级别过滤、暂停/继续、
    清空本地显示；WS 断开时给出可手动刷新的提示，不自动空闲轮询。
-6. 设置：Vault 解锁/锁定、系统信息（版本、状态、kill switch、清理错误、
-   daemon socket），说明主密码与记住密码的行为。
+6. 设置：SplitTun 密码状态、系统信息（版本、状态、kill switch、清理错误、
+   daemon socket），说明 SplitTun 密码、自动锁定与加密数据的行为。
 
-认证流程：加载后先调用 `GET /api/v1/system`，401 时显示 token 输入页并
-调用 `POST /api/v1/login`；成功后加载各页面数据。所有 `fetch` 使用
+认证流程：加载后先调用 `GET /api/v1/auth/status` 与 `GET /api/v1/system`，401 时显示
+SplitTun 密码登录页并调用 `POST /api/v1/login`（首次设置密码时 `create=true`）；成功后
+加载各页面数据，五分钟后或任意 401 时回到登录页。所有 `fetch` 使用
 `credentials: "same-origin"`。
