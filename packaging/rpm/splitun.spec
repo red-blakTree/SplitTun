@@ -14,7 +14,7 @@
 
 Name:           splitun
 Version:        0.1.0
-Release:        3%{?dist}
+Release:        4%{?dist}
 Summary:        OpenConnect split-tunnel client with domain and app routing
 
 License:        GPL-3.0-only
@@ -87,6 +87,8 @@ fi
 %{_tmpfilesdir}/splitun.conf
 
 %changelog
+* Thu Dec 17 2026 red_blackTree <binarytreerust@outlook.com> - 0.1.0-4
+- Correct source addresses of split-tunnel traffic with SNAT
 * Thu Dec 17 2026 red_blackTree <binarytreerust@outlook.com> - 0.1.0-3
 - Redact connection and access destinations from logs
 
