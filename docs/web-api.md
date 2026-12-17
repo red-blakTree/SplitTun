@@ -118,9 +118,14 @@ profile 字段：`id`（ASCII 字母/数字/`-`/`_`，最大 128）、`name`、`
 ## 分流规则
 
 Rule JSON 与 daemon 协议一致：
-`{"match":{"type":"domain","pattern":".example.com"},"action":"vpn","priority":10,"enabled":true}`，
+`{"match":{"type":"domain","pattern":"^.+\\.example\\.com$"},"action":"vpn","priority":10,"enabled":true}`，
 `match.type` 可为 `domain` 或 `app`；`action` 为 `vpn` 或 `direct`。
 `priority` 在全部规则中必须唯一。
+
+- `domain` 的 `pattern` 是 Rust 正则表达式，对规范化域名（小写、无末尾点）做整串匹配，
+  忽略大小写；无效正则在规则校验阶段返回错误。旧版精确域名/前导点后缀模式会在 daemon
+  加载配置时自动转换为等价正则并持久化（schema 1 配置在首次成功解锁时写回）。
+- `app` 仍按可执行文件名（不带 `/`）或绝对路径（以 `/` 开头）匹配。
 
 - `GET /api/v1/rules` → `{"rules":[...]}`（按 priority 升序）
 - `PUT /api/v1/rules`，body `{"rules":[...]}` → 整表替换，返回 `{"rules":[...]}`

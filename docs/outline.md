@@ -48,7 +48,7 @@
 - 每条规则编译为对应路径。
 
 ### 5.2 按网站（域名）
-- 规则：域名或后缀，如 `example.com`、`.example.com`。
+- 规则：域名使用 Rust 正则表达式，对规范化域名整串匹配并忽略大小写（如 `^example\.com$`、`^.+\.example\.com$`）；应用规则仍按文件名或绝对路径匹配。
 - 主方案：本地 DNS 拦截，命中域名由 VPN 侧 DNS 解析，真实 IP 写入 nftables set。
 - 补充：按规则域名周期预解析。
 - 解析器接管：后续需适配宿主解析器管理方式（NetworkManager、dnsmasq、systemd-resolved）；接管要可恢复且能检测外部改写，恢复时不得覆盖外部新配置。M1 仅支持可控的普通 `resolv.conf`，适配作为 M5 收敛项。

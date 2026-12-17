@@ -170,7 +170,7 @@ Web 必须能连接控制 socket（root、同 UID 或 `splitun` 组）。`splitu
 
 规则按 `priority` 升序匹配，首个启用的命中规则生效，未命中时默认直连。`priority` 在所有规则中必须唯一。
 
-- `match.type = "domain"`：不带前导点匹配精确域名；以 `.` 开头匹配其子域名（不含后缀自身）。ASCII、大小写不敏感，IDN 需要写成 punycode。
+- `match.type = "domain"`：`pattern` 是 Rust 正则表达式，对规范化后的域名（小写、不含末尾点）做**整串匹配**，且忽略大小写。正则隐式位于 `^(?:...)$` 之间；不支持 look-around 与回溯引用。IDN 需要写成 punycode。旧版本的精确域名/前导点后缀规则会自动转换为等价正则并持久化；仍处于旧 schema 1（含明文 profile 凭据）的配置会在首次成功解锁 SplitTun 密码时完成写回。
 - `match.type = "app"`：不带 `/` 匹配 `/proc/<pid>/exe` 的文件名；以 `/` 开头按绝对路径匹配。
 - `action = "vpn"` 或 `"direct"`：显式 `direct` 规则可用于白名单中的例外。
 
@@ -178,14 +178,14 @@ Web 必须能连接控制 socket（root、同 UID 或 `splitun` 组）。`splitu
 
 ```json
 {
-  "match": { "type": "domain", "pattern": ".example.com" },
+  "match": { "type": "domain", "pattern": "^.+\\.example\\.com$" },
   "action": "vpn",
   "priority": 10,
   "enabled": true
 }
 ```
 
-域名规则依赖本地 DNS 观察到的解析结果。CNAME 与 HTTPS/SVCB 目标继承原查询规则的动作；地址按 TTL 过期并保留 60 秒宽限期，空答案和临时失败不清空已有映射。VPN 规则域名的 AAAA 查询返回空答案，同时将观察到的 IPv6 地址加入丢弃集合。
+域名规则依赖本地 DNS 观察到的解析结果。CNAME 与 HTTPS/SVCB 目标继承原查询规则的动作；地址按 TTL 过期并保留 60 秒宽限期，空答案和临时失败不清空已有映射。周期预解析只能枚举可确定为字面量域名的正则规则（如 `^vpn\.example\.com$`）；一般正则规则在域名被本地 DNS 观察后生效。VPN 规则域名的 AAAA 查询返回空答案，同时将观察到的 IPv6 地址加入丢弃集合。
 
 ## 数据与文件
 
