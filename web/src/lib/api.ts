@@ -102,6 +102,14 @@ export interface ConnectionInfo {
   username: string | null;
 }
 
+/** `GET /api/v1/events` WebSocket 持续推送的 daemon 状态快照。 */
+export interface DaemonState {
+  connection: ConnectionInfo;
+  kill_switch: boolean;
+  cleanup_pending: boolean;
+  cleanup_errors: string[];
+}
+
 export interface AppInfo {
   name: string;
   exe_path: string;
@@ -229,6 +237,11 @@ export function login(token: string): Promise<OkResponse> {
   });
 }
 
+/** 退出当前会话：清除 splitun-web 内存中的会话与 HttpOnly cookie。 */
+export function logout(): Promise<OkResponse> {
+  return request<OkResponse>(`${API_BASE}/logout`, { method: 'POST' });
+}
+
 export function getSystem(): Promise<SystemInfo> {
   return request<SystemInfo>(`${API_BASE}/system`);
 }
@@ -339,3 +352,15 @@ export function logStreamUrl(): string {
 export function openLogStream(): WebSocket {
   return new WebSocket(logStreamUrl());
 }
+
+/** 当前 origin 下的 daemon 状态 WebSocket 地址（ws:// 或 wss://）。 */
+export function stateStreamUrl(): string {
+  const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${scheme}//${window.location.host}${API_BASE}/events`;
+}
+
+/** 打开当前 origin 下的 daemon 状态 WebSocket（由调用方管理关闭与重连时机）。 */
+export function openStateStream(): WebSocket {
+  return new WebSocket(stateStreamUrl());
+}
+

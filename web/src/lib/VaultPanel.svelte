@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { ApiError, errorMessage } from './api';
+  import { ApiError } from './api';
+  import { friendlyErrorMessage } from './errors';
   import { formatRemaining } from './format';
   import Icon from './Icon.svelte';
   import { vault } from './vault.svelte';
@@ -18,7 +19,7 @@
     try {
       await vault.refresh();
     } catch (error) {
-      loadError = errorMessage(error);
+      loadError = friendlyErrorMessage(error);
     } finally {
       loading = false;
     }
@@ -50,7 +51,7 @@
       confirmPassword = '';
       loadError = null;
     } catch (error) {
-      actionError = errorMessage(error);
+      actionError = friendlyErrorMessage(error);
     } finally {
       busy = null;
     }
@@ -65,7 +66,7 @@
     try {
       await vault.lock();
     } catch (error) {
-      actionError = errorMessage(error);
+      actionError = friendlyErrorMessage(error);
       if (error instanceof ApiError && error.status === 409) {
         // 状态冲突：以后端状态为准重新同步。
         void load();
@@ -184,4 +185,75 @@
     主密码只随解锁请求提交给后端，不写入 localStorage / sessionStorage。倒计时由前端按解锁时刻计算，
     到期后界面立即回到锁定状态，后续操作不再使用旧密钥。
   </p>
+
+  {#if vault.locked && vault.initialized}
+    <details class="vault-reset">
+      <summary>忘记主密码？</summary>
+      <div class="vault-reset-body">
+        <p class="muted small">
+          主密码无法找回，也没有后门。如果确认要放弃 Vault 中已保存的密码：使用 systemd 时，请停止
+          splitun-web 与 splitun 服务，删除 <code>/var/lib/splitun/vault.json</code>，再重新启动服务
+          （非 systemd 部署请停止并重启对应的 splitun-web / splitun-daemon 进程）：
+        </p>
+        <pre class="vault-reset-cmd">sudo systemctl stop splitun-web splitun.service
+sudo rm /var/lib/splitun/vault.json
+sudo systemctl start splitun-web</pre>
+        <p class="muted small">
+          <strong>删除前请确认：</strong>Vault 中的主密码与全部已保存 VPN 密码会永久丢失（profile 与分流规则保留），
+          之后需要回到本面板重新设置主密码；如果只是暂时不想使用已保存密码，可以解锁后继续使用。
+        </p>
+      </div>
+    </details>
+  {/if}
 </section>
+
+<style>
+  .vault-reset {
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+  }
+
+  .vault-reset summary {
+    cursor: pointer;
+    color: var(--text-secondary);
+    font-size: 13px;
+    font-weight: 550;
+  }
+
+  .vault-reset summary:hover {
+    color: var(--text);
+  }
+
+  .vault-reset-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 10px;
+  }
+
+  .vault-reset-body p {
+    line-height: 1.65;
+  }
+
+  .vault-reset-body code {
+    padding: 1px 5px;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    background: var(--surface-2);
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+
+  .vault-reset-cmd {
+    margin: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.6;
+    overflow-x: auto;
+    white-space: pre;
+  }
+</style>

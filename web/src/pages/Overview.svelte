@@ -1,33 +1,28 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
-    errorMessage,
-    getConnection,
     getDns,
     getLogs,
     getProfiles,
     getRules,
-    getSystem,
-    type ConnectionInfo,
     type ConnectionState,
     type DnsStatus,
     type LogEntry,
     type Profile,
     type Rule,
-    type SystemInfo,
   } from '../lib/api';
+  import { connectionStore } from '../lib/connection.svelte';
+  import { friendlyErrorMessage } from '../lib/errors';
   import { connectionStateLabel, formatLogTime } from '../lib/format';
   import Icon from '../lib/Icon.svelte';
 
-  type Section = 'system' | 'connection' | 'profiles' | 'rules' | 'dns' | 'logs';
+  type Section = 'profiles' | 'rules' | 'dns' | 'logs';
   type SectionErrors = Record<Section, string | null>;
 
   function emptyErrors(): SectionErrors {
-    return { system: null, connection: null, profiles: null, rules: null, dns: null, logs: null };
+    return { profiles: null, rules: null, dns: null, logs: null };
   }
 
-  let system = $state<SystemInfo | null>(null);
-  let connection = $state<ConnectionInfo | null>(null);
   let profileList = $state<Profile[]>([]);
   let ruleList = $state<Rule[]>([]);
   let dns = $state<DnsStatus | null>(null);
@@ -37,15 +32,21 @@
   let loading = $state(false);
   let refreshing = $state(false);
   let errors = $state<SectionErrors>(emptyErrors());
+  let connectionError = $state<string | null>(null);
 
-  const connState = $derived<ConnectionState | null>(connection?.state ?? system?.state ?? null);
+  const connection = $derived(connectionStore.connection);
+  const connState = $derived<ConnectionState | null>(connectionStore.state);
+  const killSwitch = $derived(connectionStore.killSwitch);
+  const cleanupPending = $derived(connectionStore.cleanupPending);
+  const cleanupErrors = $derived(connectionStore.cleanupErrors);
   const activeProfile = $derived.by(() => {
-    const profileId = connection?.profile_id;
+    const profileId = connectionStore.connection?.profile_id;
     if (!profileId) {
       return null;
     }
     return profileList.find((item) => item.id === profileId) ?? null;
   });
+  const isFirstRun = $derived(loaded && !errors.profiles && profileList.length === 0);
   const recentLogs = $derived([...logEntries].reverse());
   const enabledRules = $derived(ruleList.filter((rule) => rule.enabled).length);
   const domainRules = $derived(ruleList.filter((rule) => rule.match.type === 'domain').length);
@@ -61,46 +62,39 @@
       loading = true;
     }
     errors = emptyErrors();
+    connectionError = null;
 
-    const [systemResult, connectionResult, profilesResult, rulesResult, dnsResult, logsResult] =
+    const [connectionResult, profilesResult, rulesResult, dnsResult, logsResult] =
       await Promise.allSettled([
-        getSystem(),
-        getConnection(),
+        connectionStore.refresh(),
         getProfiles(),
         getRules(),
         getDns(),
         getLogs(8),
       ]);
 
-    if (systemResult.status === 'fulfilled') {
-      system = systemResult.value;
-    } else {
-      errors.system = errorMessage(systemResult.reason);
-    }
-    if (connectionResult.status === 'fulfilled') {
-      connection = connectionResult.value;
-    } else {
-      errors.connection = errorMessage(connectionResult.reason);
+    if (connectionResult.status === 'rejected') {
+      connectionError = friendlyErrorMessage(connectionResult.reason);
     }
     if (profilesResult.status === 'fulfilled') {
       profileList = profilesResult.value.profiles;
     } else {
-      errors.profiles = errorMessage(profilesResult.reason);
+      errors.profiles = friendlyErrorMessage(profilesResult.reason);
     }
     if (rulesResult.status === 'fulfilled') {
       ruleList = rulesResult.value.rules;
     } else {
-      errors.rules = errorMessage(rulesResult.reason);
+      errors.rules = friendlyErrorMessage(rulesResult.reason);
     }
     if (dnsResult.status === 'fulfilled') {
       dns = dnsResult.value;
     } else {
-      errors.dns = errorMessage(dnsResult.reason);
+      errors.dns = friendlyErrorMessage(dnsResult.reason);
     }
     if (logsResult.status === 'fulfilled') {
       logEntries = logsResult.value.entries;
     } else {
-      errors.logs = errorMessage(logsResult.reason);
+      errors.logs = friendlyErrorMessage(logsResult.reason);
     }
 
     loaded = true;
@@ -162,7 +156,7 @@
     <div class="page-header-main">
       <h1 class="page-title">概览</h1>
       <p class="page-subtitle">
-        连接状态、当前 profile、规则数量、DNS 接管与缓存摘要，以及最近日志。数据仅在打开本页或手动刷新时读取，不会空闲轮询。
+        连接状态、Kill switch 与清理状态通过 /api/v1/events 事件流实时更新；profile、规则、DNS 与日志摘要仅在打开本页或手动刷新时读取，不会空闲轮询。
       </p>
     </div>
     <div class="page-actions">
@@ -186,12 +180,10 @@
     </div>
   {:else}
     <section class="card hero-card" aria-labelledby="connection-hero-title">
-      {#if errors.system && errors.connection}
+      {#if connectionError}
         <div class="banner banner-error" role="alert">
           <span class="banner-icon"><Icon name="alert" size={16} /></span>
-          <span class="banner-text">
-            无法读取连接状态：{errors.system ?? errors.connection}
-          </span>
+          <span class="banner-text">无法读取连接状态：{connectionError}</span>
           <button type="button" class="btn btn-sm btn-ghost" onclick={() => void load()}>重试</button>
         </div>
       {:else}
@@ -221,28 +213,87 @@
             {:else if connState === 'idle'}
               <p class="hero-meta muted">没有活动连接。前往“VPN 配置”选择 profile 并连接。</p>
             {/if}
-            {#if errors.system}
-              <p class="hero-error">系统状态读取失败：{errors.system}</p>
-            {:else if errors.connection}
-              <p class="hero-error">连接详情读取失败：{errors.connection}</p>
-            {:else if errors.profiles && connection?.profile_id}
+            {#if connState === 'idle'}
+              <div class="hero-cta">
+                <a class="btn btn-primary btn-sm" href="#/vpn">前往 VPN 配置</a>
+                <a class="btn btn-sm" href="#/rules">配置分流规则</a>
+              </div>
+            {/if}
+            {#if errors.profiles && connection?.profile_id}
               <p class="hero-error">profile 列表读取失败，无法显示名称：{errors.profiles}</p>
+            {/if}
+            {#if cleanupPending}
+              <p class="hero-error">清理挂起：上一次断开或规则变更的清理尚未完成，daemon 会自动重试。</p>
+            {/if}
+            {#if cleanupErrors.length > 0}
+              <p class="hero-error">
+                最近清理错误：{cleanupErrors[0]}
+                {#if cleanupErrors.length > 1}（共 {cleanupErrors.length} 条，详见设置）{/if}
+              </p>
             {/if}
           </div>
         </div>
-        {#if system}
-          <div class="hero-side">
-            <span class="badge {system.kill_switch ? 'badge-success' : 'badge-neutral'}">
-              Kill switch {system.kill_switch ? '已开启' : '未开启'}
-            </span>
-            <span class="badge {connState === 'idle' ? 'badge-neutral' : 'badge-info'}">
-              <span class="status-dot"></span>
-              {connectionStateLabel(connState ?? 'idle')}
-            </span>
-          </div>
-        {/if}
+        <div class="hero-side">
+          <span class="badge {killSwitch ? 'badge-success' : 'badge-neutral'}">
+            Kill switch {killSwitch ? '已开启' : '未开启'}
+          </span>
+          <span class="badge {connState === null || connState === 'idle' ? 'badge-neutral' : 'badge-info'}">
+            <span class="status-dot"></span>
+            {connState === null ? '状态未知' : connectionStateLabel(connState)}
+          </span>
+          <span class="badge {cleanupPending ? 'badge-warning' : 'badge-neutral'}">
+            {cleanupPending ? '清理挂起' : '无清理挂起'}
+          </span>
+        </div>
       {/if}
     </section>
+
+    {#if isFirstRun}
+      <section class="card first-run" aria-labelledby="first-run-title">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title" id="first-run-title">首次使用清单</h2>
+            <p class="card-subtitle">按顺序完成以下步骤即可开始分流；创建第一个 VPN 配置后此清单会自动消失。</p>
+          </div>
+        </div>
+        <ol class="first-run-steps">
+          <li>
+            <span class="step-index" aria-hidden="true">1</span>
+            <div class="step-copy">
+              <strong>设置 Vault 主密码</strong>
+              <span class="muted small">
+                用于加密保存勾选“记住密码”的 VPN 密码；解锁密钥只在 splitun-web 内存中保留 300 秒。
+              </span>
+            </div>
+            <a class="btn btn-sm" href="#/settings">前往设置</a>
+          </li>
+          <li>
+            <span class="step-index" aria-hidden="true">2</span>
+            <div class="step-copy">
+              <strong>创建 VPN 配置（profile）</strong>
+              <span class="muted small">填写服务器地址、用户名，并决定是否开启“记住密码”。</span>
+            </div>
+            <a class="btn btn-sm" href="#/vpn">前往 VPN 配置</a>
+          </li>
+          <li>
+            <span class="step-index" aria-hidden="true">3</span>
+            <div class="step-copy">
+              <strong>添加分流规则</strong>
+              <span class="muted small">按域名或应用指定走 VPN 或直连；未命中时默认直连。</span>
+            </div>
+            <a class="btn btn-sm" href="#/rules">前往分流规则</a>
+          </li>
+          <li>
+            <span class="step-index" aria-hidden="true">4</span>
+            <div class="step-copy">
+              <strong>连接 VPN</strong>
+              <span class="muted small">在 VPN 配置页选择 profile 并输入密码连接；连接状态会实时更新。</span>
+            </div>
+            <a class="btn btn-primary btn-sm" href="#/vpn">去连接</a>
+          </li>
+        </ol>
+      </section>
+    {/if}
 
     <div class="summary-grid">
       <section class="card" aria-labelledby="rules-summary-title">
@@ -261,7 +312,10 @@
             <span class="banner-text">读取规则失败：{errors.rules}</span>
           </div>
         {:else if ruleList.length === 0}
-          <div class="mini-empty">尚无规则，所有流量默认直连。</div>
+          <div class="mini-empty">
+            尚无规则，所有流量默认直连。
+            <a class="btn btn-sm" href="#/rules">添加规则</a>
+          </div>
         {:else}
           <div class="metric-row">
             <span class="metric-value">{ruleList.length}</span>
@@ -475,6 +529,64 @@
     flex-wrap: wrap;
   }
 
+  .hero-cta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+  }
+
+  .first-run-steps {
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .first-run-steps li {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .first-run-steps li:last-child {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+
+  .step-index {
+    display: inline-grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    background: var(--primary-soft);
+    color: var(--primary);
+    font-size: 12px;
+    font-weight: 700;
+  }
+
+  .step-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    flex: 1 1 220px;
+    min-width: 0;
+  }
+
+  .step-copy strong {
+    font-size: 13.5px;
+  }
+
+  .step-copy .small {
+    line-height: 1.55;
+  }
+
   .summary-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -528,6 +640,10 @@
   }
 
   .mini-empty {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
     padding: 14px 0 6px;
     color: var(--text-muted);
     font-size: 13px;

@@ -17,7 +17,7 @@
   --border-strong: #c8d2e0;
   --text: #172033;
   --text-secondary: #4a5a72;
-  --text-muted: #78869a;
+  --text-muted: #5b687c;
 
   --primary: #3b5bdb;
   --primary-hover: #2f4bc4;
@@ -964,18 +964,19 @@ dialog.modal[open] {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .vault-unlock .input {
-    width: 100%;
-    min-width: 150px;
-  }
-
   .vault-unlock {
     width: 100%;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
   }
 
   .vault-unlock .input {
-    flex: 1;
+    width: 100%;
+    min-width: 0;
+    flex: 1 1 100%;
+  }
+
+  .vault-unlock .btn {
+    flex: 1 1 100%;
   }
 
   .vault-controls {

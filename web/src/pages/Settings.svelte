@@ -1,21 +1,24 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { errorMessage, getSystem, type SystemInfo } from '../lib/api';
+  import type { ConnectionState } from '../lib/api';
+  import { connectionStore } from '../lib/connection.svelte';
+  import { friendlyErrorMessage } from '../lib/errors';
   import { connectionStateLabel } from '../lib/format';
   import Icon from '../lib/Icon.svelte';
   import VaultPanel from '../lib/VaultPanel.svelte';
+  import { vault } from '../lib/vault.svelte';
 
-  let system = $state<SystemInfo | null>(null);
-  let loading = $state(true);
+  let loading = $state(false);
   let error = $state<string | null>(null);
+  const system = $derived(connectionStore.system);
 
   async function load() {
     loading = true;
     error = null;
     try {
-      system = await getSystem();
+      await connectionStore.refresh();
     } catch (err) {
-      error = errorMessage(err);
+      error = friendlyErrorMessage(err);
     } finally {
       loading = false;
     }
@@ -25,7 +28,7 @@
     void load();
   });
 
-  function stateBadgeClass(state: string): string {
+  function stateBadgeClass(state: ConnectionState | null): string {
     switch (state) {
       case 'connected':
         return 'badge-success';
@@ -64,7 +67,9 @@
     <div class="card-header">
       <div>
         <h2 class="card-title" id="system-info-title">系统信息</h2>
-        <p class="card-subtitle">数据来自 <code>GET /api/v1/system</code>，仅在打开本页或点击刷新时读取。</p>
+        <p class="card-subtitle">
+          数据来自 <code>GET /api/v1/system</code> 与 <code>/api/v1/events</code>；打开本页或点击刷新时重新读取，连接与清理状态实时更新。
+        </p>
       </div>
     </div>
 
@@ -84,10 +89,14 @@
         <div class="info-item">
           <dt>连接状态</dt>
           <dd>
-            <span class="badge {stateBadgeClass(system.state)}">
-              <span class="status-dot"></span>
-              {connectionStateLabel(system.state)}
-            </span>
+            {#if connectionStore.state === null}
+              <span class="badge badge-neutral">状态未知</span>
+            {:else}
+              <span class="badge {stateBadgeClass(connectionStore.state)}">
+                <span class="status-dot"></span>
+                {connectionStateLabel(connectionStore.state)}
+              </span>
+            {/if}
           </dd>
         </div>
         <div class="info-item">
@@ -101,7 +110,7 @@
         <div class="info-item">
           <dt>Kill switch</dt>
           <dd>
-            {#if system.kill_switch}
+            {#if connectionStore.killSwitch}
               <span class="badge badge-success">已开启</span>
             {:else}
               <span class="badge badge-neutral">未开启</span>
@@ -111,7 +120,7 @@
         <div class="info-item">
           <dt>清理挂起</dt>
           <dd>
-            {#if system.cleanup_pending}
+            {#if connectionStore.cleanupPending}
               <span class="badge badge-warning">有清理任务待完成</span>
             {:else}
               <span class="badge badge-neutral">无</span>
@@ -121,7 +130,9 @@
         <div class="info-item">
           <dt>Vault 状态</dt>
           <dd>
-            {#if system.vault_locked}
+            {#if !vault.loaded}
+              <span class="muted">读取中…</span>
+            {:else if vault.locked}
               <span class="badge badge-neutral"><Icon name="lock" size={12} />已锁定</span>
             {:else}
               <span class="badge badge-success"><Icon name="unlock" size={12} />已解锁</span>
@@ -135,13 +146,13 @@
         <div class="info-item field-full">
           <dt>清理错误</dt>
           <dd>
-            {#if system.cleanup_errors.length === 0}
+            {#if connectionStore.cleanupErrors.length === 0}
               <span class="muted">无</span>
             {:else}
               <div class="banner banner-error">
                 <span class="banner-icon"><Icon name="alert" size={16} /></span>
                 <ul class="cleanup-errors">
-                  {#each system.cleanup_errors as item, index (index)}
+                  {#each connectionStore.cleanupErrors as item, index (index)}
                     <li>{item}</li>
                   {/each}
                 </ul>

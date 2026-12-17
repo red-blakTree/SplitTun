@@ -8,12 +8,14 @@
   import VpnProfiles from './pages/VpnProfiles.svelte';
   import {
     ApiError,
-    errorMessage,
-    getSystem,
     login,
+    logout,
     setUnauthorizedHandler,
-    type SystemInfo,
+    type ConnectionState,
   } from './lib/api';
+  import { connectionStore } from './lib/connection.svelte';
+  import { friendlyErrorMessage } from './lib/errors';
+  import { connectionStateLabel } from './lib/format';
   import Icon from './lib/Icon.svelte';
   import type { IconName } from './lib/icons';
   import { vault } from './lib/vault.svelte';
@@ -36,22 +38,50 @@
     { id: 'settings', label: '设置', icon: 'settings' },
   ];
 
+  const PAGE_IDS = new Set<string>(NAV_ITEMS.map((item) => item.id));
+
+  /** hash 路由：#/overview、#/vpn、#/rules、#/apps、#/logs、#/settings；未知 hash 回退到概览。 */
+  function pageFromHash(): PageId {
+    const raw = window.location.hash.replace(/^#\/?/, '');
+    return PAGE_IDS.has(raw) ? (raw as PageId) : 'overview';
+  }
+
   let phase = $state<Phase>('checking');
-  let page = $state<PageId>('overview');
-  let system = $state<SystemInfo | null>(null);
+  let page = $state<PageId>(pageFromHash());
   let bootError = $state<string | null>(null);
   let token = $state('');
   let loginBusy = $state(false);
   let loginError = $state<string | null>(null);
   let loginNotice = $state<string | null>(null);
+  let logoutBusy = $state(false);
+
+  // phase === 'ready' 时启动 daemon 状态事件流；离开 ready（401 / 登出 / 启动失败）时停止。
+  $effect(() => {
+    if (phase !== 'ready') {
+      return;
+    }
+    connectionStore.startEvents();
+    return () => connectionStore.stopEvents();
+  });
+
+  function syncPageFromLocation() {
+    page = pageFromHash();
+  }
+
+  function clearSessionState() {
+    connectionStore.stopEvents();
+    connectionStore.reset();
+  }
 
   function handleUnauthorized() {
     if (phase === 'ready') {
       loginNotice = '会话已失效，请重新输入启动 token。';
     }
+    clearSessionState();
     token = '';
     loginError = null;
     loginBusy = false;
+    logoutBusy = false;
     phase = 'login';
   }
 
@@ -60,14 +90,17 @@
     bootError = null;
     loginError = null;
     try {
-      system = await getSystem();
-      vault.applySystem(system);
+      await connectionStore.refresh();
+      const system = connectionStore.system;
+      if (system) {
+        vault.applySystem(system);
+      }
       phase = 'ready';
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         phase = 'login';
       } else {
-        bootError = errorMessage(error);
+        bootError = friendlyErrorMessage(error);
         phase = 'error';
       }
     }
@@ -87,18 +120,21 @@
       await login(trimmed);
       loggedIn = true;
       token = '';
-      // 登录成功后重试启动时的 GET /api/v1/system。
-      system = await getSystem();
-      vault.applySystem(system);
+      // 登录成功后重试启动时的 GET /api/v1/system 与 /connection。
+      await connectionStore.refresh();
+      const system = connectionStore.system;
+      if (system) {
+        vault.applySystem(system);
+      }
       phase = 'ready';
     } catch (error) {
       if (!loggedIn) {
-        loginError = errorMessage(error);
+        loginError = friendlyErrorMessage(error);
       } else if (error instanceof ApiError && error.status === 401) {
         phase = 'login';
         loginError = '登录未生效，请重新输入 token。';
       } else {
-        bootError = errorMessage(error);
+        bootError = friendlyErrorMessage(error);
         phase = 'error';
       }
     } finally {
@@ -106,11 +142,61 @@
     }
   }
 
+  async function handleLogout() {
+    if (logoutBusy) {
+      return;
+    }
+    logoutBusy = true;
+    let notice: string | null = null;
+    try {
+      await logout();
+      notice = '已退出登录。';
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 401)) {
+        notice =
+          '未能通知 splitun-web 退出登录；已清除本地界面状态。若会话仍然有效，请刷新页面后重试。';
+      }
+    } finally {
+      logoutBusy = false;
+      clearSessionState();
+      token = '';
+      loginError = null;
+      if (notice !== null) {
+        loginNotice = notice;
+      }
+      phase = 'login';
+    }
+  }
+
+  function connectionLabel(state: ConnectionState | null): string {
+    return state === null ? '状态未知' : connectionStateLabel(state);
+  }
+
+  function stateBadgeClass(state: ConnectionState | null): string {
+    switch (state) {
+      case 'connected':
+        return 'badge-success';
+      case 'connecting':
+      case 'reconnecting':
+        return 'badge-info';
+      case 'disconnecting':
+        return 'badge-warning';
+      default:
+        return 'badge-neutral';
+    }
+  }
+
   onMount(() => {
     setUnauthorizedHandler(handleUnauthorized);
+    window.addEventListener('hashchange', syncPageFromLocation);
+    window.addEventListener('popstate', syncPageFromLocation);
+    syncPageFromLocation();
     void checkSession();
     return () => {
       setUnauthorizedHandler(null);
+      window.removeEventListener('hashchange', syncPageFromLocation);
+      window.removeEventListener('popstate', syncPageFromLocation);
+      connectionStore.stopEvents();
     };
   });
 </script>
@@ -135,8 +221,9 @@
       </div>
       <h1 class="auth-title">输入启动 token</h1>
       <p class="auth-desc">
-        splitun-web 启动时会把一次性 token 打印到 stderr，也可以直接打开带
-        <code>?token=</code> 的链接。token 只用于调用登录接口换取 HttpOnly 会话 cookie，不写入浏览器存储。
+        启动 token 在 splitun-web 进程存续期间有效（重启服务后会重新生成）。systemd 部署可用
+        <code>journalctl -u splitun-web -n 20</code> 查看启动日志中的 token，或直接打开日志里带
+        <code>?token=</code> 的链接。token 只用于换取 HttpOnly 会话 cookie，不写入浏览器存储。
       </p>
 
       {#if loginNotice}
@@ -208,25 +295,45 @@
 
       <nav class="nav" aria-label="主导航">
         {#each NAV_ITEMS as item (item.id)}
-          <button
-            type="button"
+          <a
+            href={`#/${item.id}`}
             class="nav-item"
             class:active={page === item.id}
             aria-current={page === item.id ? 'page' : undefined}
-            onclick={() => (page = item.id)}
           >
             <Icon name={item.icon} size={18} />
             <span>{item.label}</span>
-          </button>
+          </a>
         {/each}
       </nav>
 
+      <div class="sidebar-status" role="status" aria-live="polite">
+        <span class="sidebar-status-label">连接状态</span>
+        <span class="badge {stateBadgeClass(connectionStore.state)}">
+          <span class="status-dot"></span>
+          {connectionLabel(connectionStore.state)}
+        </span>
+      </div>
+
       <div class="sidebar-footer">
-        {#if system}
-          <span>SplitTun Web {system.web_version}</span>
-          <span>daemon 协议 v{system.protocol_version}</span>
+        {#if connectionStore.system}
+          <span>SplitTun Web {connectionStore.system.web_version}</span>
+          <span>daemon 协议 v{connectionStore.system.protocol_version}</span>
         {/if}
         <span>仅监听本机回环地址</span>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm sidebar-logout"
+          onclick={() => void handleLogout()}
+          disabled={logoutBusy}
+        >
+          {#if logoutBusy}
+            <span class="spinner spinner-sm"></span>
+          {:else}
+            <Icon name="power" size={14} />
+          {/if}
+          退出登录
+        </button>
       </div>
     </aside>
 
@@ -312,6 +419,7 @@
     font-size: 14px;
     text-align: left;
     cursor: pointer;
+    text-decoration: none;
     transition:
       background-color 0.15s ease,
       color 0.15s ease;
@@ -333,6 +441,20 @@
     outline-offset: 2px;
   }
 
+  .sidebar-status {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 0 10px;
+  }
+
+  .sidebar-status-label {
+    color: var(--text-muted);
+    font-size: 11.5px;
+  }
+
   .sidebar-footer {
     margin-top: auto;
     display: flex;
@@ -342,6 +464,11 @@
     font-size: 11.5px;
     line-height: 1.6;
     color: var(--text-muted);
+  }
+
+  .sidebar-logout {
+    margin-top: 8px;
+    align-self: flex-start;
   }
 
   .main {
@@ -473,12 +600,13 @@
       z-index: 30;
       height: auto;
       flex-direction: row;
+      flex-wrap: wrap;
       align-items: center;
       gap: 12px;
       padding: 10px 12px;
       border-right: 0;
       border-bottom: 1px solid var(--border);
-      overflow-x: auto;
+      overflow: visible;
     }
 
     .brand {
@@ -491,8 +619,22 @@
     }
 
     .nav {
+      order: 3;
+      flex: 1 0 100%;
       flex-direction: row;
       gap: 4px;
+      max-width: 100%;
+      overflow-x: auto;
+    }
+
+    .sidebar-status {
+      order: 1;
+      margin-left: auto;
+      padding: 0;
+    }
+
+    .sidebar-status-label {
+      display: none;
     }
 
     .nav-item {
@@ -503,7 +645,21 @@
     }
 
     .sidebar-footer {
+      order: 2;
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      gap: 8px;
+      margin-top: 0;
+      padding: 0;
+    }
+
+    .sidebar-footer > span {
       display: none;
+    }
+
+    .sidebar-logout {
+      margin-top: 0;
     }
 
     .main {
