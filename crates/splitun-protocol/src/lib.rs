@@ -143,6 +143,18 @@ pub struct ConnectionInfo {
     pub username: Option<String>,
 }
 
+/// Snapshot of the daemon's observable state, pushed to event subscribers.
+/// Unlike `SystemInfo` it carries the full connection details so a client can
+/// render the connection page without polling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonState {
+    pub connection: ConnectionInfo,
+    pub kill_switch: bool,
+    pub cleanup_pending: bool,
+    pub cleanup_errors: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SystemInfo {
@@ -258,6 +270,12 @@ pub enum Request {
     SubscribeLogs {
         protocol_version: u32,
     },
+    /// Switch the connection into state streaming mode: the daemon replies
+    /// with `ok`, then pushes the current `state` and every change until the
+    /// connection closes.
+    SubscribeState {
+        protocol_version: u32,
+    },
     GetSystem {
         protocol_version: u32,
     },
@@ -305,6 +323,7 @@ impl Request {
                 protocol_version, ..
             }
             | Self::SubscribeLogs { protocol_version }
+            | Self::SubscribeState { protocol_version }
             | Self::GetSystem { protocol_version } => *protocol_version,
         }
     }
@@ -367,6 +386,10 @@ pub enum Response {
     System {
         protocol_version: u32,
         info: SystemInfo,
+    },
+    State {
+        protocol_version: u32,
+        state: DaemonState,
     },
 }
 
@@ -460,6 +483,13 @@ impl Response {
         }
     }
 
+    pub fn state(state: DaemonState) -> Self {
+        Self::State {
+            protocol_version: PROTOCOL_VERSION,
+            state,
+        }
+    }
+
     pub fn protocol_version(&self) -> u32 {
         match self {
             Self::Status {
@@ -497,6 +527,9 @@ impl Response {
                 protocol_version, ..
             }
             | Self::System {
+                protocol_version, ..
+            }
+            | Self::State {
                 protocol_version, ..
             } => *protocol_version,
         }
@@ -753,5 +786,49 @@ mod tests {
             let decoded: Response = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded, response);
         }
+    }
+
+    #[test]
+    fn subscribe_state_request_round_trips() {
+        let json = r#"{"type":"subscribe_state","protocol_version":1}"#;
+        let request = parse_request(json).unwrap();
+        assert!(matches!(request, Request::SubscribeState { .. }));
+        assert_eq!(serde_json::to_string(&request).unwrap(), json);
+
+        let err = parse_request(r#"{"type":"subscribe_state","protocol_version":1,"extra":true}"#)
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn state_response_round_trips_and_rejects_unknown_fields() {
+        let state = DaemonState {
+            connection: ConnectionInfo {
+                state: ConnectionState::Reconnecting,
+                profile_id: Some("p1".into()),
+                server_url: Some("https://vpn.example.com".into()),
+                username: Some("alice".into()),
+            },
+            kill_switch: true,
+            cleanup_pending: true,
+            cleanup_errors: vec!["cleanup failed".into()],
+        };
+        let response = Response::state(state);
+        let json = serde_json::to_string(&response).unwrap();
+        assert!(
+            json.starts_with(
+                r#"{"type":"state","protocol_version":1,"state":{"connection":{"state":"reconnecting""#
+            ),
+            "{json}"
+        );
+        let decoded: Response = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, response);
+        assert_eq!(response.protocol_version(), PROTOCOL_VERSION);
+
+        let err = serde_json::from_str::<Response>(
+            r#"{"type":"state","protocol_version":1,"state":{"connection":{"state":"idle","profile_id":null,"server_url":null,"username":null},"kill_switch":false,"cleanup_pending":false,"cleanup_errors":[],"unexpected":true}}"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
     }
 }

@@ -5,8 +5,8 @@
 //! systemd socket stays around to start it again on the next connection.
 
 use splitun_protocol::{
-    AppInfo, ConnectionInfo, ConnectionState, DnsStatus, Request, Response, Rule, SecretString,
-    SystemInfo,
+    AppInfo, ConnectionInfo, ConnectionState, DaemonState, DnsStatus, Request, Response, Rule,
+    SecretString, SystemInfo,
 };
 use std::fs;
 use std::io;
@@ -19,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::api::{self, AuthContext, PeerCredentials};
@@ -105,6 +105,7 @@ enum Command {
     Subscribed,
     RuleApplyFinished {
         session_id: u64,
+        version: u64,
         rules: Vec<Rule>,
         policy: Policy,
         result: Result<Vec<String>, String>,
@@ -115,6 +116,7 @@ enum Command {
 
 struct RuleApplyJob {
     session_id: u64,
+    version: u64,
     session: Arc<dyn VpnSession>,
     rules: Vec<Rule>,
     policy: Policy,
@@ -141,6 +143,7 @@ pub async fn run(
                 let _ = command_tx
                     .send(Command::RuleApplyFinished {
                         session_id: job.session_id,
+                        version: job.version,
                         rules: job.rules,
                         policy: job.policy,
                         result,
@@ -153,6 +156,7 @@ pub async fn run(
 
     let mut daemon = Daemon::new(engine, event_tx, store).map_err(anyhow::Error::msg)?;
     daemon.rule_apply_tx = Some(rule_apply_tx);
+    let state_rx = daemon.state_tx.subscribe();
     let mut open_connections = 0usize;
     let mut in_flight = 0usize;
     let mut handled_requests = 0usize;
@@ -164,8 +168,9 @@ pub async fn run(
                     Ok((stream, _)) => {
                         open_connections += 1;
                         let command_tx = command_tx.clone();
+                        let state_rx = state_rx.clone();
                         tokio::spawn(async move {
-                            connection_task(stream, command_tx, auth).await;
+                            connection_task(stream, command_tx, auth, state_rx).await;
                         });
                     }
                     Err(error) => {
@@ -196,12 +201,14 @@ pub async fn run(
                     }
                     Command::RuleApplyFinished {
                         session_id,
+                        version,
                         rules,
                         policy,
                         result,
                         reply,
                     } => {
-                        daemon.handle_rule_applied(session_id, rules, policy, result, reply);
+                        daemon
+                            .handle_rule_applied(session_id, version, rules, policy, result, reply);
                     }
                     Command::Shutdown => {
                         if !daemon.begin_shutdown() {
@@ -214,6 +221,8 @@ pub async fn run(
                 daemon.handle_event(event);
             }
         }
+
+        daemon.publish_state();
 
         if daemon.should_exit(
             in_flight,
@@ -229,8 +238,9 @@ pub async fn run(
                 Ok(Ok((stream, _))) => {
                     open_connections += 1;
                     let command_tx = command_tx.clone();
+                    let state_rx = state_rx.clone();
                     tokio::spawn(async move {
-                        connection_task(stream, command_tx, auth).await;
+                        connection_task(stream, command_tx, auth, state_rx).await;
                     });
                 }
                 _ => break,
@@ -250,6 +260,8 @@ struct Daemon {
     session_generation: u64,
     rules: Vec<Rule>,
     policy: Policy,
+    rule_version: u64,
+    applied_rule_version: u64,
     store: Store,
     connection_profile: Option<String>,
     connection_server_url: Option<String>,
@@ -261,6 +273,7 @@ struct Daemon {
     cleanup_errors: Vec<String>,
     rule_apply_tx: Option<mpsc::UnboundedSender<RuleApplyJob>>,
     kill_switch_armed: bool,
+    state_tx: watch::Sender<DaemonState>,
 }
 
 impl Daemon {
@@ -279,6 +292,8 @@ impl Daemon {
             session_generation: 0,
             rules,
             policy,
+            rule_version: 0,
+            applied_rule_version: 0,
             store,
             connection_profile: None,
             connection_server_url: None,
@@ -290,6 +305,18 @@ impl Daemon {
             cleanup_errors: Vec::new(),
             rule_apply_tx: None,
             kill_switch_armed: false,
+            state_tx: watch::channel(DaemonState {
+                connection: ConnectionInfo {
+                    state: ConnectionState::Idle,
+                    profile_id: None,
+                    server_url: None,
+                    username: None,
+                },
+                kill_switch: false,
+                cleanup_pending: false,
+                cleanup_errors: Vec::new(),
+            })
+            .0,
         })
     }
 
@@ -452,6 +479,9 @@ impl Daemon {
                 let _ = reply.send(Response::error(
                     "log subscriptions are handled by the connection",
                 ));
+            }
+            Request::SubscribeState { .. } => {
+                let _ = reply.send(Response::state(self.current_state()));
             }
             Request::GetSystem { .. } => {
                 let _ = reply.send(Response::system(SystemInfo {
@@ -623,6 +653,7 @@ impl Daemon {
         };
         let session = self.session.as_ref().map(Arc::clone);
         if let Some(session) = session {
+            let version = self.rule_version.wrapping_add(1);
             if let Err(error) = self.store.set_rules(rules.clone()) {
                 let _ = reply.send(Response::error(format!("failed to save rules: {error}")));
                 return;
@@ -630,6 +661,7 @@ impl Daemon {
             if let Some(sender) = self.rule_apply_tx.as_ref() {
                 let job = RuleApplyJob {
                     session_id: self.session_generation,
+                    version,
                     session,
                     rules,
                     policy,
@@ -645,17 +677,30 @@ impl Daemon {
                     let _ = job
                         .reply
                         .send(Response::error("rule apply worker is not available"));
+                } else {
+                    self.rule_version = version;
                 }
                 return;
             }
+            self.rule_version = version;
             let result = session.set_rules(policy.clone()).await;
-            self.handle_rule_applied(self.session_generation, rules, policy, result, reply);
+            self.handle_rule_applied(
+                self.session_generation,
+                version,
+                rules,
+                policy,
+                result,
+                reply,
+            );
             return;
         }
+        let version = self.rule_version.wrapping_add(1);
         match self.store.set_rules(rules.clone()) {
             Ok(()) => {
                 self.policy = policy;
                 self.rules = rules;
+                self.rule_version = version;
+                self.applied_rule_version = version;
                 let _ = reply.send(Response::ok());
             }
             Err(error) => {
@@ -667,6 +712,7 @@ impl Daemon {
     fn handle_rule_applied(
         &mut self,
         session_id: u64,
+        version: u64,
         rules: Vec<Rule>,
         policy: Policy,
         result: Result<Vec<String>, String>,
@@ -674,9 +720,23 @@ impl Daemon {
     ) {
         match result {
             Ok(cleanup_warnings) => {
-                self.policy = policy;
-                self.rules = rules;
+                if version >= self.applied_rule_version {
+                    self.policy = policy;
+                    self.rules = rules;
+                    self.applied_rule_version = version;
+                    // The new rules were persisted before the apply started. Write
+                    // them back on success so a later snapshot cannot leave the
+                    // store behind the running state. Only the latest requested
+                    // update may write; an older success must not clobber a newer
+                    // update that is still queued.
+                    if version == self.rule_version
+                        && let Err(error) = self.store.set_rules(self.rules.clone())
+                    {
+                        tracing::warn!("failed to persist rules after apply: {error}");
+                    }
+                }
                 if session_id != self.session_generation
+                    && version == self.rule_version
                     && let (Some(session), Some(sender)) = (
                         self.session.as_ref().map(Arc::clone),
                         self.rule_apply_tx.as_ref(),
@@ -685,6 +745,7 @@ impl Daemon {
                     let (reply_tx, _reply_rx) = oneshot::channel();
                     let _ = sender.send(RuleApplyJob {
                         session_id: self.session_generation,
+                        version: self.rule_version,
                         session,
                         rules: self.rules.clone(),
                         policy: self.policy.clone(),
@@ -702,7 +763,12 @@ impl Daemon {
                 let _ = reply.send(response);
             }
             Err(error) => {
-                if let Err(restore_error) = self.store.set_rules(self.rules.clone()) {
+                // Roll back the pre-written snapshot only while this update is
+                // still the latest requested one. A newer update owns the store
+                // and must not be reverted by this older job's failure.
+                if version == self.rule_version
+                    && let Err(restore_error) = self.store.set_rules(self.rules.clone())
+                {
                     tracing::warn!(
                         "failed to restore saved rules after apply error: {restore_error}"
                     );
@@ -889,6 +955,30 @@ impl Daemon {
         self.connection_username = None;
     }
 
+    fn current_state(&self) -> DaemonState {
+        DaemonState {
+            connection: ConnectionInfo {
+                state: self.phase,
+                profile_id: self.connection_profile.clone(),
+                server_url: self.connection_server_url.clone(),
+                username: self.connection_username.clone(),
+            },
+            kill_switch: self.kill_switch_armed,
+            cleanup_pending: self.cleanup_in_progress,
+            cleanup_errors: self.cleanup_errors.clone(),
+        }
+    }
+
+    /// Publish the current state to watch subscribers. The watch channel keeps
+    /// only the latest value, so a slow subscriber cannot make the daemon queue
+    /// stale snapshots; identical snapshots are not published again.
+    fn publish_state(&self) {
+        let state = self.current_state();
+        if *self.state_tx.borrow() != state {
+            self.state_tx.send_replace(state);
+        }
+    }
+
     /// Returns `true` if the daemon must keep running until the session stops.
     fn begin_shutdown(&mut self) -> bool {
         if self.phase == ConnectionState::Idle && !self.cleanup_in_progress {
@@ -1043,11 +1133,17 @@ fn state_label(state: ConnectionState) -> &'static str {
     }
 }
 
-async fn connection_task(stream: UnixStream, command_tx: mpsc::Sender<Command>, auth: AuthContext) {
+async fn connection_task(
+    stream: UnixStream,
+    command_tx: mpsc::Sender<Command>,
+    auth: AuthContext,
+    state_rx: watch::Receiver<DaemonState>,
+) {
     let mut counted_open = true;
     match authorize(&stream, &auth) {
         Ok(peer) => {
-            if let Err(error) = serve_connection(stream, &command_tx, peer, &mut counted_open).await
+            if let Err(error) =
+                serve_connection(stream, &command_tx, peer, &mut counted_open, state_rx).await
             {
                 tracing::debug!("control connection ended: {error}");
             }
@@ -1086,6 +1182,7 @@ async fn serve_connection(
     command_tx: &mpsc::Sender<Command>,
     peer: ConnectionPeer,
     counted_open: &mut bool,
+    state_rx: watch::Receiver<DaemonState>,
 ) -> io::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = LineReader::new(read_half);
@@ -1119,6 +1216,32 @@ async fn serve_connection(
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
                     },
+                    result = reader.wait_for_eof() => {
+                        result?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if let Ok(Request::SubscribeState { .. }) = &request {
+            let mut state_rx = state_rx;
+            // The subscription stays counted as an open connection: the daemon
+            // keeps running until the subscriber closes its end.
+            write_response(&mut write_half, &Response::ok()).await?;
+            let mut last = state_rx.borrow_and_update().clone();
+            write_response(&mut write_half, &Response::state(last.clone())).await?;
+            loop {
+                tokio::select! {
+                    changed = state_rx.changed() => {
+                        if changed.is_err() {
+                            return Ok(());
+                        }
+                        let state = state_rx.borrow_and_update().clone();
+                        if state != last {
+                            last = state.clone();
+                            write_response(&mut write_half, &Response::state(state)).await?;
+                        }
+                    }
                     result = reader.wait_for_eof() => {
                         result?;
                         return Ok(());
@@ -1281,7 +1404,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
-    use splitun_protocol::{RuleAction, RuleMatch, SecretString};
+    use splitun_protocol::{DaemonState, RuleAction, RuleMatch, SecretString};
     use tokio::io::AsyncReadExt;
     use tokio::net::UnixStream;
 
@@ -1455,6 +1578,23 @@ mod tests {
             bytes.push(buffer[0]);
         }
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn read_state_until(
+        stream: &mut UnixStream,
+        condition: impl Fn(&DaemonState) -> bool,
+    ) -> DaemonState {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match read_response(stream).await {
+                    Response::State { state, .. } if condition(&state) => return state,
+                    Response::State { .. } => continue,
+                    other => panic!("expected state response, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("expected state update before timeout")
     }
 
     async fn connect(path: &Path) -> UnixStream {
@@ -2126,6 +2266,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn state_subscription_pushes_snapshot_and_changes() {
+        let socket = TempSocket::new("subscribe-state");
+        let mut daemon = spawn_daemon(&socket, true, FakeStart::Connected).await;
+        let mut subscriber = connect(&socket.path).await;
+        send_line(
+            &mut subscriber,
+            r#"{"type":"subscribe_state","protocol_version":1}"#,
+        )
+        .await;
+        assert_eq!(read_response(&mut subscriber).await, Response::ok());
+        match read_response(&mut subscriber).await {
+            Response::State { state, .. } => {
+                assert_eq!(state.connection.state, ConnectionState::Idle);
+                assert!(!state.kill_switch);
+                assert!(!state.cleanup_pending);
+                assert!(state.cleanup_errors.is_empty());
+            }
+            other => panic!("expected initial state, got {other:?}"),
+        }
+
+        // A subscription is an open connection and must keep the daemon alive
+        // even when there is no session and no request in flight.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut daemon)
+                .await
+                .is_err(),
+            "daemon must stay alive while a state subscriber is connected"
+        );
+
+        let mut control = connect(&socket.path).await;
+        send_line(&mut control, r#"{"type":"status","protocol_version":1}"#).await;
+        assert_eq!(
+            read_response(&mut control).await,
+            Response::status(ConnectionState::Idle)
+        );
+        // A request that does not change daemon state must not trigger a
+        // duplicate state event.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                read_state_until(&mut subscriber, |_| true)
+            )
+            .await
+            .is_err(),
+            "unchanged state must not be pushed again"
+        );
+
+        send_line(
+            &mut control,
+            r#"{"type":"connect","protocol_version":1,"server_url":"https://vpn.example.com","username":"alice","password":"secret"}"#,
+        )
+        .await;
+        assert_eq!(read_response(&mut control).await, Response::ok());
+        let connected = read_state_until(&mut subscriber, |state| {
+            state.connection.state == ConnectionState::Connected
+        })
+        .await;
+        assert_eq!(
+            connected.connection.server_url.as_deref(),
+            Some("https://vpn.example.com")
+        );
+
+        send_line(
+            &mut control,
+            r#"{"type":"disconnect","protocol_version":1}"#,
+        )
+        .await;
+        assert_eq!(read_response(&mut control).await, Response::ok());
+        let idle = read_state_until(&mut subscriber, |state| {
+            state.connection.state == ConnectionState::Idle
+        })
+        .await;
+        assert!(!idle.cleanup_pending);
+        assert!(idle.cleanup_errors.is_empty());
+
+        drop(control);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut daemon)
+                .await
+                .is_err(),
+            "daemon must wait for the state subscriber to close"
+        );
+        drop(subscriber);
+        expect_exit(daemon).await;
+    }
+
+    #[tokio::test]
+    async fn subscribe_state_request_returns_current_snapshot() {
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut daemon = Daemon::new(
+            Arc::new(FakeEngine {
+                mode: FakeStart::Connected,
+                reject_rules: false,
+                shutdown_failures: 0,
+            }),
+            event_tx,
+            temp_store("state-snapshot"),
+        )
+        .unwrap();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        daemon
+            .handle_request(
+                Ok(Request::SubscribeState {
+                    protocol_version: 1,
+                }),
+                self_peer(),
+                reply_tx,
+            )
+            .await;
+        match reply_rx.await.unwrap() {
+            Response::State { state, .. } => {
+                assert_eq!(state, daemon.current_state());
+                assert_eq!(state.connection.state, ConnectionState::Idle);
+            }
+            other => panic!("expected state snapshot, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn cleanup_failure_is_reported_and_retried_until_success() {
         let socket = TempSocket::new("cleanup-retry");
         let listener = UnixListener::bind(&socket.path).unwrap();
@@ -2244,11 +2503,16 @@ mod tests {
 
     struct GatedEngine {
         gate: std::sync::Arc<tokio::sync::Semaphore>,
+        reject_first: bool,
+        apply_entered: std::sync::Arc<AtomicU64>,
     }
 
     struct GatedSession {
         events: UnboundedSender<VpnEvent>,
         gate: std::sync::Arc<tokio::sync::Semaphore>,
+        reject_first: bool,
+        apply_entered: std::sync::Arc<AtomicU64>,
+        apply_attempts: std::sync::Arc<AtomicU64>,
     }
 
     impl VpnSession for GatedSession {
@@ -2261,10 +2525,18 @@ mod tests {
             _policy: Policy,
         ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + '_>> {
             let gate = std::sync::Arc::clone(&self.gate);
+            let reject_first = self.reject_first;
+            let apply_entered = std::sync::Arc::clone(&self.apply_entered);
+            let apply_attempts = std::sync::Arc::clone(&self.apply_attempts);
             Box::pin(async move {
+                apply_entered.fetch_add(1, Ordering::SeqCst);
                 let permit = gate.acquire().await.map_err(|error| error.to_string())?;
                 permit.forget();
-                Ok(Vec::new())
+                if reject_first && apply_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err("fake session rejected the first rule update".into())
+                } else {
+                    Ok(Vec::new())
+                }
             })
         }
 
@@ -2311,6 +2583,9 @@ mod tests {
             Ok(Box::new(GatedSession {
                 events,
                 gate: std::sync::Arc::clone(&self.gate),
+                reject_first: self.reject_first,
+                apply_entered: std::sync::Arc::clone(&self.apply_entered),
+                apply_attempts: std::sync::Arc::new(AtomicU64::new(0)),
             }))
         }
     }
@@ -2322,6 +2597,8 @@ mod tests {
         let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
         let engine = std::sync::Arc::new(GatedEngine {
             gate: std::sync::Arc::clone(&gate),
+            reject_first: false,
+            apply_entered: std::sync::Arc::new(AtomicU64::new(0)),
         });
         let store = temp_store("async-rules");
         let daemon = tokio::spawn(run(listener, engine, auth_context(), true, store, false));
@@ -2362,5 +2639,100 @@ mod tests {
         drop(status_client);
         drop(client);
         expect_exit(daemon).await;
+    }
+
+    #[tokio::test]
+    async fn failed_rule_update_does_not_discard_a_later_successful_update() {
+        let socket = TempSocket::new("concurrent-rules");
+        let listener = UnixListener::bind(&socket.path).unwrap();
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let apply_entered = std::sync::Arc::new(AtomicU64::new(0));
+        let engine = std::sync::Arc::new(GatedEngine {
+            gate: std::sync::Arc::clone(&gate),
+            reject_first: true,
+            apply_entered: std::sync::Arc::clone(&apply_entered),
+        });
+        let dir = temp_state_dir("concurrent-rules");
+        let store = Store::open(&dir).unwrap();
+        let daemon = tokio::spawn(run(listener, engine, auth_context(), true, store, false));
+        let mut client = connect(&socket.path).await;
+        let mut second_client = connect(&socket.path).await;
+        send_line(
+            &mut client,
+            r#"{"type":"connect","protocol_version":1,"server_url":"https://vpn.example.com","username":"alice","password":"secret"}"#,
+        )
+        .await;
+        assert_eq!(read_response(&mut client).await, Response::ok());
+
+        send_line(
+            &mut client,
+            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":".first.example"},"action":"vpn","priority":10,"enabled":true}]}"#,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while apply_entered.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first rule update should start applying");
+
+        send_line(
+            &mut second_client,
+            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":".second.example"},"action":"vpn","priority":10,"enabled":true}]}"#,
+        )
+        .await;
+        let second_rule = RuleMatch::Domain {
+            pattern: ".second.example".into(),
+        };
+        // The second update queues behind the blocked first one and is
+        // persisted before its own apply can finish.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let rules = Store::open(&dir).unwrap().rules();
+                if rules.len() == 1 && rules[0].match_rule == second_rule {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("second rule update should be persisted while queued");
+
+        gate.add_permits(1);
+        assert!(matches!(
+            read_response(&mut client).await,
+            Response::Error { .. }
+        ));
+        // The failed first update must not roll the store back over the newer
+        // update that the second request already persisted.
+        let persisted = Store::open(&dir).unwrap().rules();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].match_rule, second_rule);
+
+        gate.add_permits(1);
+        assert_eq!(read_response(&mut second_client).await, Response::ok());
+        send_line(
+            &mut second_client,
+            r#"{"type":"get_rules","protocol_version":1}"#,
+        )
+        .await;
+        match read_response(&mut second_client).await {
+            Response::Rules { rules, .. } => {
+                assert_eq!(rules.len(), 1);
+                assert_eq!(rules[0].match_rule, second_rule);
+            }
+            other => panic!("expected rules, got {other:?}"),
+        }
+        let persisted = Store::open(&dir).unwrap().rules();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].match_rule, second_rule);
+
+        send_line(&mut client, r#"{"type":"disconnect","protocol_version":1}"#).await;
+        assert_eq!(read_response(&mut client).await, Response::ok());
+        drop(client);
+        drop(second_client);
+        expect_exit(daemon).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
