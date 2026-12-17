@@ -126,7 +126,7 @@
 ## 12. 技术栈
 - 语言：Rust stable（edition 2024），首版仅 Linux。
 - 异步运行时：tokio。
-- 启动方式：systemd socket activation（解析 `LISTEN_FDS`）；socket 单元常驻，service 不自动启动、不自动重启；最小能力 `CAP_NET_ADMIN` + `CAP_NET_BIND_SERVICE`，此外需要写入 `/etc/resolv.conf` 与 `/run/splitun`（以 root 部署时由属主权限满足）。
+- 启动方式：systemd socket activation（解析 `LISTEN_FDS`）；socket 单元常驻，service 不自动启动、不自动重启；最小能力 `CAP_NET_ADMIN` + `CAP_NET_BIND_SERVICE`，此外需要写入 `/etc/resolv.conf` 与 `/run/splitun`、`/var/lib/splitun`（以 root 部署时由属主权限满足）。
 - 工作区布局：
   - `crates/splitun-protocol`：RPC、规则、事件等共享类型。
   - `crates/splitun-daemon`：lib + daemon 二进制（vpn/net/dns/policy/session/store/api 模块）。
@@ -177,7 +177,7 @@
 ## 15. 按需启动
 - 未启用 VPN 时 daemon 不运行；常驻的是 systemd socket 单元，监听 `/run/splitun/control.sock`（root:splitun，0660），首个连接触发 service 启动。
 - service 不设开机启动、不自动重启；单实例由 systemd 保证，手动启动时用 flock 锁文件防止多实例；网络/DNS 全局状态另由 `/run/splitun/state.lock` 保护，与 `--socket` 路径无关。
-- 存活条件：VPN 会话或重连进行中、或正在处理请求；无会话且请求处理完，清理后退出。Web 只在连接期间保持事件流，空闲时不轮询 daemon。
+- 存活条件：VPN 会话或重连进行中、或正在处理请求；无会话且请求处理完，清理后退出。Web 只在连接/清理期间保持对 daemon 的状态事件订阅；浏览器端事件 WebSocket 可保持打开，但空闲时不会唤醒或保持 daemon 存活。
 - 每次启动先幂等清理残留 tun/nft/ip rule/DNS，再进入未连接状态；关闭 VPN 时 CANCEL 会话 → 清理网络/DNS → 清空本次密码 → 回复/推送 → 退出。连接失败同样清理后退出。
 - 清理失败时保留可重试状态并返回错误；关闭 DNS/监听任务后再完成退出，避免端口和状态残留。
 - 查询类请求也会触发启动，daemon 返回未连接后退出。
