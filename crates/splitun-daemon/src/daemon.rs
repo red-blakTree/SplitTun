@@ -1919,7 +1919,7 @@ mod tests {
         let mut client = connect(&socket.path).await;
         let rules = vec![Rule {
             match_rule: RuleMatch::Domain {
-                pattern: ".example.com".into(),
+                pattern: "^.+\\.example\\.com$".into(),
             },
             action: RuleAction::Vpn,
             priority: 10,
@@ -1927,7 +1927,7 @@ mod tests {
         }];
         send_line(
             &mut client,
-            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":".example.com"},"action":"vpn","priority":10,"enabled":true}]}"#,
+            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":"^.+\\.example\\.com$"},"action":"vpn","priority":10,"enabled":true}]}"#,
         )
         .await;
         assert_eq!(read_response(&mut client).await, Response::ok());
@@ -1945,7 +1945,7 @@ mod tests {
         let mut client = connect(&socket.path).await;
         let rules = vec![Rule {
             match_rule: RuleMatch::Domain {
-                pattern: ".example.com".into(),
+                pattern: "^.+\\.example\\.com$".into(),
             },
             action: RuleAction::Vpn,
             priority: 10,
@@ -1953,13 +1953,13 @@ mod tests {
         }];
         send_line(
             &mut client,
-            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":".example.com"},"action":"vpn","priority":10,"enabled":true}]}"#,
+            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":"^.+\\.example\\.com$"},"action":"vpn","priority":10,"enabled":true}]}"#,
         )
         .await;
         assert_eq!(read_response(&mut client).await, Response::ok());
         send_line(
             &mut client,
-            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":"not a domain"},"action":"vpn","priority":10,"enabled":true}]}"#,
+            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":"("},"action":"vpn","priority":10,"enabled":true}]}"#,
         )
         .await;
         assert!(matches!(
@@ -1986,7 +1986,7 @@ mod tests {
 
         send_line(
             &mut client,
-            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":".example.com"},"action":"vpn","priority":10,"enabled":true}]}"#,
+            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":"^.+\\.example\\.com$"},"action":"vpn","priority":10,"enabled":true}]}"#,
         )
         .await;
         assert!(matches!(
@@ -2179,7 +2179,7 @@ mod tests {
         let mut client = connect(&first_socket.path).await;
         send_line(
             &mut client,
-            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":".example.com"},"action":"vpn","priority":10,"enabled":true}]}"#,
+            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":"^.+\\.example\\.com$"},"action":"vpn","priority":10,"enabled":true}]}"#,
         )
         .await;
         assert_eq!(read_response(&mut client).await, Response::ok());
@@ -2729,7 +2729,7 @@ mod tests {
 
         send_line(
             &mut client,
-            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":".example.com"},"action":"vpn","priority":10,"enabled":true}]}"#,
+            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":"^.+\\.example\\.com$"},"action":"vpn","priority":10,"enabled":true}]}"#,
         )
         .await;
         // While the session is still applying rules, another request must be
@@ -2783,7 +2783,7 @@ mod tests {
 
         send_line(
             &mut client,
-            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":".first.example"},"action":"vpn","priority":10,"enabled":true}]}"#,
+            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":"^.+\\.first\\.example$"},"action":"vpn","priority":10,"enabled":true}]}"#,
         )
         .await;
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -2796,11 +2796,11 @@ mod tests {
 
         send_line(
             &mut second_client,
-            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":".second.example"},"action":"vpn","priority":10,"enabled":true}]}"#,
+            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":"^.+\\.second\\.example$"},"action":"vpn","priority":10,"enabled":true}]}"#,
         )
         .await;
         let second_rule = RuleMatch::Domain {
-            pattern: ".second.example".into(),
+            pattern: "^.+\\.second\\.example$".into(),
         };
         // The second update queues behind the blocked first one and is
         // persisted before its own apply can finish.

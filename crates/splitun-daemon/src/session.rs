@@ -1711,7 +1711,7 @@ mod tests {
     fn policy_with_priority(action: RuleAction, priority: u32) -> Policy {
         Policy::new(&[Rule {
             match_rule: RuleMatch::Domain {
-                pattern: ".example.com".into(),
+                pattern: "^.+\\.example\\.com$".into(),
             },
             action,
             priority,
@@ -1959,7 +1959,7 @@ mod tests {
         let policy = Policy::new(&[
             Rule {
                 match_rule: RuleMatch::Domain {
-                    pattern: ".example.com".into(),
+                    pattern: "^.+\\.example\\.com$".into(),
                 },
                 action: RuleAction::Vpn,
                 priority: 20,
@@ -2023,7 +2023,7 @@ mod tests {
     fn kill_switch_plan_is_marked_and_keeps_ipv6_drop() {
         let policy = Policy::new(&[Rule {
             match_rule: RuleMatch::Domain {
-                pattern: ".example.com".into(),
+                pattern: "^.+\\.example\\.com$".into(),
             },
             action: RuleAction::Vpn,
             priority: 10,

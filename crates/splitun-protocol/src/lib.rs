@@ -58,8 +58,8 @@ pub enum RuleAction {
     Direct,
 }
 
-/// What a rule matches. `domain` patterns without a leading dot match the
-/// exact name; patterns with a leading dot match subdomains of the suffix.
+/// What a rule matches. `domain` patterns are Rust regular expressions matched
+/// against the whole normalized, lowercase domain name, case-insensitively.
 /// `app` patterns without a slash match the executable basename; patterns
 /// starting with a slash match the absolute executable path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

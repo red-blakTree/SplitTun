@@ -1,45 +1,99 @@
 //! Split-tunnel rule validation and evaluation.
 //!
 //! Rules are ordered by ascending `priority`; the first enabled matching rule
-//! wins and anything unmatched stays direct (whitelist mode). An exact domain
-//! pattern matches only that name; a pattern with a leading dot matches its
-//! subdomains, not the suffix itself. An app pattern without a slash matches
+//! wins and anything unmatched stays direct (whitelist mode). A domain pattern
+//! is a Rust regular expression matched against the whole normalized lowercase
+//! domain name, case-insensitively. An app pattern without a slash matches
 //! the executable basename and a pattern starting with a slash matches the
 //! absolute executable path.
 
 use std::collections::BTreeSet;
 
+use regex::{Regex, RegexBuilder};
 use splitun_protocol::{Rule, RuleAction, RuleMatch};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DomainPattern {
-    Exact(String),
-    Suffix(String),
+pub const MAX_DOMAIN_REGEX_LEN: usize = 4096;
+
+#[derive(Debug, Clone)]
+pub struct DomainPattern {
+    regex: Regex,
+    /// The rule is a plain domain literal, so periodic pre-resolution can
+    /// enumerate it. General regular expressions cannot be enumerated.
+    exact: Option<String>,
 }
 
 impl DomainPattern {
     fn parse(raw: &str) -> Result<Self, String> {
-        let raw = raw.strip_suffix('.').unwrap_or(raw);
-        if let Some(suffix) = raw.strip_prefix('.') {
-            if suffix.is_empty() {
-                return Err("suffix pattern must not be empty".into());
-            }
-            Ok(Self::Suffix(validate_domain_name(suffix)?))
-        } else {
-            if raw.is_empty() {
-                return Err("domain pattern must not be empty".into());
-            }
-            Ok(Self::Exact(validate_domain_name(raw)?))
+        if raw.is_empty() {
+            return Err("domain regex must not be empty".into());
         }
+        if raw.len() > MAX_DOMAIN_REGEX_LEN {
+            return Err(format!(
+                "domain regex is longer than {MAX_DOMAIN_REGEX_LEN} bytes"
+            ));
+        }
+        let regex = RegexBuilder::new(&format!("^(?:{raw})$"))
+            .case_insensitive(true)
+            .build()
+            .map_err(|error| format!("invalid regular expression: {error}"))?;
+        Ok(Self {
+            regex,
+            exact: literal_domain(raw),
+        })
     }
 
     pub fn matches(&self, domain: &str) -> bool {
-        match self {
-            Self::Exact(pattern) => domain == pattern,
-            Self::Suffix(suffix) => domain
-                .strip_suffix(suffix)
-                .is_some_and(|prefix| prefix.ends_with('.')),
+        self.regex.is_match(domain)
+    }
+
+    pub fn exact_domain(&self) -> Option<&str> {
+        self.exact.as_deref()
+    }
+}
+
+/// Extract an exact domain when the regex is only an escaped literal domain
+/// (optionally wrapped in `^...$`). Used for legacy migration and for periodic
+/// pre-resolution; anything with regex operators returns `None`.
+fn literal_domain(pattern: &str) -> Option<String> {
+    let inner = pattern.strip_prefix('^').unwrap_or(pattern);
+    let inner = inner.strip_suffix('$').unwrap_or(inner);
+    let mut literal = String::new();
+    let mut chars = inner.chars();
+    while let Some(character) = chars.next() {
+        if character == '\\' {
+            let escaped = chars.next()?;
+            if !escaped.is_ascii_punctuation() {
+                return None;
+            }
+            literal.push(escaped);
+        } else if character.is_ascii_alphanumeric() || character == '-' {
+            literal.push(character);
+        } else {
+            return None;
         }
+    }
+    if literal.is_empty() {
+        return None;
+    }
+    validate_domain_name(&literal).ok()
+}
+
+/// Convert a legacy exact/suffix domain pattern into an equivalent regular
+/// expression for [`DomainPattern`].
+pub fn legacy_domain_pattern_to_regex(raw: &str) -> Result<String, String> {
+    let raw = raw.strip_suffix('.').unwrap_or(raw);
+    if let Some(suffix) = raw.strip_prefix('.') {
+        if suffix.is_empty() {
+            return Err("suffix pattern must not be empty".into());
+        }
+        let suffix = validate_domain_name(suffix)?;
+        Ok(format!("^.+\\.{}$", regex::escape(&suffix)))
+    } else {
+        if raw.is_empty() {
+            return Err("domain pattern must not be empty".into());
+        }
+        let exact = validate_domain_name(raw)?;
+        Ok(format!("^{}$", regex::escape(&exact)))
     }
 }
 
@@ -90,13 +144,13 @@ impl AppPattern {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum CompiledMatch {
     Domain(DomainPattern),
     App(AppPattern),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct CompiledRule {
     pub priority: u32,
     pub action: RuleAction,
@@ -124,7 +178,7 @@ impl Policy {
                 RuleMatch::Domain { pattern } => {
                     CompiledMatch::Domain(DomainPattern::parse(pattern).map_err(|error| {
                         format!(
-                            "rule with priority {}: invalid domain pattern {pattern:?}: {error}",
+                            "rule with priority {}: invalid domain regex {pattern:?}: {error}",
                             rule.priority
                         )
                     })?)
@@ -195,13 +249,15 @@ impl Policy {
         })
     }
 
-    /// Exact names whose effective action is VPN, used for periodic
-    /// pre-resolution. Suffix patterns cannot be enumerated.
+    /// Literal domain names whose effective action is VPN, used for periodic
+    /// pre-resolution. General regular expressions cannot be enumerated.
     pub fn vpn_exact_domains(&self) -> Vec<String> {
         let mut domains = BTreeSet::new();
         for rule in &self.rules {
-            if let CompiledMatch::Domain(DomainPattern::Exact(domain)) = &rule.matcher {
-                domains.insert(domain.clone());
+            if let CompiledMatch::Domain(pattern) = &rule.matcher
+                && let Some(domain) = pattern.exact_domain()
+            {
+                domains.insert(domain.to_owned());
             }
         }
         domains
@@ -289,21 +345,38 @@ mod tests {
 
     #[test]
     fn unmatched_domains_are_direct() {
-        let policy = Policy::new(&[rule(".example.com", RuleAction::Vpn, 10, true)]).unwrap();
+        let policy =
+            Policy::new(&[rule("^.+\\.example\\.com$", RuleAction::Vpn, 10, true)]).unwrap();
         assert_eq!(policy.evaluate("example.com"), RuleAction::Direct);
         assert_eq!(policy.evaluate("other.test"), RuleAction::Direct);
     }
 
     #[test]
-    fn exact_pattern_matches_only_the_apex() {
-        let policy = Policy::new(&[rule("example.com", RuleAction::Vpn, 10, true)]).unwrap();
+    fn regex_matches_the_whole_domain_case_insensitively() {
+        let policy = Policy::new(&[rule("^Example\\.COM$", RuleAction::Vpn, 10, true)]).unwrap();
         assert_eq!(policy.evaluate("example.com"), RuleAction::Vpn);
+        assert_eq!(policy.evaluate("EXAMPLE.COM."), RuleAction::Vpn);
         assert_eq!(policy.evaluate("www.example.com"), RuleAction::Direct);
     }
 
     #[test]
-    fn suffix_pattern_matches_subdomains_but_not_the_suffix() {
-        let policy = Policy::new(&[rule(".example.com", RuleAction::Vpn, 10, true)]).unwrap();
+    fn regex_supports_groups_and_alternation() {
+        let policy = Policy::new(&[rule(
+            "^(foo|bar)\\.example\\.com$",
+            RuleAction::Vpn,
+            10,
+            true,
+        )])
+        .unwrap();
+        assert_eq!(policy.evaluate("foo.example.com"), RuleAction::Vpn);
+        assert_eq!(policy.evaluate("bar.example.com"), RuleAction::Vpn);
+        assert_eq!(policy.evaluate("baz.example.com"), RuleAction::Direct);
+    }
+
+    #[test]
+    fn suffix_regex_matches_subdomains_but_not_the_suffix() {
+        let policy =
+            Policy::new(&[rule("^.+\\.example\\.com$", RuleAction::Vpn, 10, true)]).unwrap();
         assert_eq!(policy.evaluate("www.example.com"), RuleAction::Vpn);
         assert_eq!(policy.evaluate("a.b.example.com"), RuleAction::Vpn);
         assert_eq!(policy.evaluate("example.com"), RuleAction::Direct);
@@ -313,8 +386,8 @@ mod tests {
     #[test]
     fn lower_priority_number_wins() {
         let policy = Policy::new(&[
-            rule(".example.com", RuleAction::Direct, 20, true),
-            rule(".example.com", RuleAction::Vpn, 10, true),
+            rule("^.+\\.example\\.com$", RuleAction::Direct, 20, true),
+            rule("^.+\\.example\\.com$", RuleAction::Vpn, 10, true),
         ])
         .unwrap();
         assert_eq!(policy.evaluate("www.example.com"), RuleAction::Vpn);
@@ -323,8 +396,8 @@ mod tests {
     #[test]
     fn explicit_direct_rule_overrides_vpn_suffix() {
         let policy = Policy::new(&[
-            rule(".example.com", RuleAction::Vpn, 10, true),
-            rule("direct.example.com", RuleAction::Direct, 5, true),
+            rule("^.+\\.example\\.com$", RuleAction::Vpn, 10, true),
+            rule("^direct\\.example\\.com$", RuleAction::Direct, 5, true),
         ])
         .unwrap();
         assert_eq!(policy.evaluate("www.example.com"), RuleAction::Vpn);
@@ -333,7 +406,7 @@ mod tests {
 
     #[test]
     fn disabled_rules_are_ignored() {
-        let policy = Policy::new(&[rule("example.com", RuleAction::Vpn, 10, false)]).unwrap();
+        let policy = Policy::new(&[rule("^example\\.com$", RuleAction::Vpn, 10, false)]).unwrap();
         assert_eq!(policy.evaluate("example.com"), RuleAction::Direct);
         assert!(!policy.has_vpn_rules());
     }
@@ -341,8 +414,8 @@ mod tests {
     #[test]
     fn duplicate_priorities_are_rejected() {
         let error = Policy::new(&[
-            rule("a.example.com", RuleAction::Vpn, 10, true),
-            rule("b.example.com", RuleAction::Direct, 10, true),
+            rule("^a\\.example\\.com$", RuleAction::Vpn, 10, true),
+            rule("^b\\.example\\.com$", RuleAction::Direct, 10, true),
         ])
         .unwrap_err();
         assert!(error.contains("priority 10"), "{error}");
@@ -350,42 +423,64 @@ mod tests {
 
     #[test]
     fn invalid_patterns_are_rejected() {
-        for pattern in [
-            "",
-            ".",
-            "..example.com",
-            "exa mple.com",
-            "-bad.example.com",
-            "*.example.com",
-        ] {
+        for pattern in ["", "(", "[", "*", "(?P<"] {
             assert!(
                 Policy::new(&[rule(pattern, RuleAction::Vpn, 1, true)]).is_err(),
+                "{pattern:?} should be rejected"
+            );
+        }
+        let too_long = "a".repeat(MAX_DOMAIN_REGEX_LEN + 1);
+        assert!(Policy::new(&[rule(&too_long, RuleAction::Vpn, 1, true)]).is_err());
+    }
+
+    #[test]
+    fn legacy_domain_patterns_convert_to_equivalent_regex() {
+        assert_eq!(
+            legacy_domain_pattern_to_regex("example.com").unwrap(),
+            "^example\\.com$"
+        );
+        assert_eq!(
+            legacy_domain_pattern_to_regex("Example.COM.").unwrap(),
+            "^example\\.com$"
+        );
+        assert_eq!(
+            legacy_domain_pattern_to_regex(".example.com").unwrap(),
+            "^.+\\.example\\.com$"
+        );
+        for pattern in ["", ".", "..example.com", "exa mple.com", "-bad.example.com"] {
+            assert!(
+                legacy_domain_pattern_to_regex(pattern).is_err(),
                 "{pattern:?} should be rejected"
             );
         }
     }
 
     #[test]
-    fn names_are_normalized_case_and_trailing_dot() {
-        let policy = Policy::new(&[rule("Example.COM", RuleAction::Vpn, 1, true)]).unwrap();
-        assert_eq!(policy.evaluate("example.com"), RuleAction::Vpn);
-        assert_eq!(policy.evaluate("EXAMPLE.COM."), RuleAction::Vpn);
-    }
-
-    #[test]
     fn pre_resolution_uses_effective_exact_vpn_domains() {
         let policy = Policy::new(&[
-            rule("vpn.example.com", RuleAction::Vpn, 10, true),
-            rule(".example.com", RuleAction::Direct, 20, true),
-            rule("direct.example.com", RuleAction::Direct, 30, true),
-            rule("shadowed.example.com", RuleAction::Vpn, 15, true),
-            rule("shadowed.example.com", RuleAction::Direct, 5, true),
+            rule("^vpn\\.example\\.com$", RuleAction::Vpn, 10, true),
+            rule("^.+\\.example\\.com$", RuleAction::Direct, 20, true),
+            rule("^direct\\.example\\.com$", RuleAction::Direct, 30, true),
+            rule("^shadowed\\.example\\.com$", RuleAction::Vpn, 15, true),
+            rule("^shadowed\\.example\\.com$", RuleAction::Direct, 5, true),
         ])
         .unwrap();
         assert_eq!(
             policy.vpn_exact_domains(),
             vec!["vpn.example.com".to_string()]
         );
+    }
+
+    #[test]
+    fn non_literal_regex_has_no_pre_resolution_domain() {
+        let policy = Policy::new(&[rule(
+            "^(foo|bar)\\.example\\.com$",
+            RuleAction::Vpn,
+            10,
+            true,
+        )])
+        .unwrap();
+        assert!(policy.vpn_exact_domains().is_empty());
     }
 
     #[test]
@@ -445,7 +540,7 @@ mod tests {
     #[test]
     fn duplicate_priorities_across_rule_types_are_rejected() {
         let error = Policy::new(&[
-            rule("example.com", RuleAction::Vpn, 10, true),
+            rule("^example\\.com$", RuleAction::Vpn, 10, true),
             app_rule("curl", RuleAction::Vpn, 10, true),
         ])
         .unwrap_err();

@@ -18,8 +18,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use splitun_protocol::{Profile, Rule, SecretString, ServerEntry, VaultInfo};
+use splitun_protocol::{Profile, Rule, RuleMatch, SecretString, ServerEntry, VaultInfo};
 use zeroize::{Zeroize, Zeroizing};
+
+use crate::policy;
 
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/splitun";
 pub const CONFIG_FILE_NAME: &str = "config.toml";
@@ -27,8 +29,9 @@ pub const VAULT_FILE_NAME: &str = "vault.json";
 /// Profile metadata without secret fields. Legacy schema 1 profiles still
 /// carry plaintext `server_url`/`username`; they are moved into the vault on
 /// the first operation that provides the vault key.
-pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+pub const CONFIG_SCHEMA_VERSION: u32 = 3;
 pub const LEGACY_CONFIG_SCHEMA_VERSION: u32 = 1;
+const RULES_REGEX_CONFIG_SCHEMA_VERSION: u32 = 2;
 pub const VAULT_SCHEMA_VERSION: u32 = 2;
 pub const LEGACY_VAULT_SCHEMA_VERSION: u32 = 1;
 
@@ -165,13 +168,15 @@ impl Store {
         })?;
 
         let config_path = dir.join(CONFIG_FILE_NAME);
+        let mut needs_config_save = false;
         let config = match fs::read_to_string(&config_path) {
             Ok(contents) => {
-                let config: StoredConfig = toml::from_str(&contents).map_err(|error| {
+                let mut config: StoredConfig = toml::from_str(&contents).map_err(|error| {
                     format!("failed to parse {}: {error}", config_path.display())
                 })?;
                 if config.schema_version != CONFIG_SCHEMA_VERSION
                     && config.schema_version != LEGACY_CONFIG_SCHEMA_VERSION
+                    && config.schema_version != RULES_REGEX_CONFIG_SCHEMA_VERSION
                 {
                     return Err(format!(
                         "unsupported config schema_version {} in {} (expected {CONFIG_SCHEMA_VERSION})",
@@ -179,13 +184,32 @@ impl Store {
                         config_path.display()
                     ));
                 }
-                if config.schema_version == CONFIG_SCHEMA_VERSION
+                if config.schema_version >= RULES_REGEX_CONFIG_SCHEMA_VERSION
                     && config.profiles.iter().any(ProfileMeta::has_plaintext)
                 {
                     return Err(format!(
                         "{} contains plaintext profile credentials in schema_version {CONFIG_SCHEMA_VERSION}",
                         config_path.display()
                     ));
+                }
+                if config.schema_version < CONFIG_SCHEMA_VERSION {
+                    for rule in &mut config.rules {
+                        if let RuleMatch::Domain { pattern } = &mut rule.match_rule {
+                            *pattern = policy::legacy_domain_pattern_to_regex(pattern).map_err(
+                                |error| {
+                                    format!(
+                                        "failed to migrate domain rule with priority {} in {}: {error}",
+                                        rule.priority,
+                                        config_path.display()
+                                    )
+                                },
+                            )?;
+                        }
+                    }
+                    if config.schema_version >= RULES_REGEX_CONFIG_SCHEMA_VERSION {
+                        config.schema_version = CONFIG_SCHEMA_VERSION;
+                        needs_config_save = true;
+                    }
                 }
                 config
             }
@@ -219,7 +243,7 @@ impl Store {
         if config_path.exists() {
             enforce_private_mode(&config_path)?;
         }
-        if !config_path.exists() {
+        if !config_path.exists() || needs_config_save {
             store.save_config()?;
         }
         Ok(store)
@@ -356,6 +380,12 @@ impl Store {
     }
 
     pub fn set_rules(&mut self, rules: Vec<Rule>) -> Result<(), String> {
+        if self.config.schema_version < CONFIG_SCHEMA_VERSION {
+            return Err(
+                "legacy configuration must be migrated with the SplitTun password before rules can be changed"
+                    .into(),
+            );
+        }
         let previous = std::mem::replace(&mut self.config.rules, rules);
         if let Err(error) = self.save_config() {
             self.config.rules = previous;
@@ -787,7 +817,7 @@ mod tests {
         store.set_profiles(vec![profile.clone()], &key).unwrap();
         let rule = Rule {
             match_rule: splitun_protocol::RuleMatch::Domain {
-                pattern: ".example.com".into(),
+                pattern: "^.+\\.example\\.com$".into(),
             },
             action: splitun_protocol::RuleAction::Vpn,
             priority: 10,
@@ -835,7 +865,7 @@ mod tests {
         assert_eq!(profiles[0].username, "alice");
         let config_contents = fs::read_to_string(dir.join(CONFIG_FILE_NAME)).unwrap();
         assert!(
-            config_contents.contains("schema_version = 2"),
+            config_contents.contains("schema_version = 3"),
             "{config_contents}"
         );
         assert!(
@@ -843,6 +873,72 @@ mod tests {
             "{config_contents}"
         );
         assert!(!config_contents.contains("alice"), "{config_contents}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_domain_rules_are_migrated_to_regex_on_open() {
+        let dir = temp_dir("rule-migration");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(CONFIG_FILE_NAME),
+            "schema_version = 2\n\
+             \n\
+             [[rules]]\n\
+             priority = 10\n\
+             action = \"vpn\"\n\
+             enabled = true\n\
+             [rules.match]\n\
+             type = \"domain\"\n\
+             pattern = \".example.com\"\n\
+             \n\
+             [[rules]]\n\
+             priority = 20\n\
+             action = \"direct\"\n\
+             enabled = true\n\
+             [rules.match]\n\
+             type = \"domain\"\n\
+             pattern = \"Example.COM\"\n\
+             \n\
+             [[rules]]\n\
+             priority = 30\n\
+             action = \"vpn\"\n\
+             enabled = true\n\
+             [rules.match]\n\
+             type = \"app\"\n\
+             pattern = \"curl\"\n",
+        )
+        .unwrap();
+        let store = Store::open(&dir).unwrap();
+        let rules = store.rules();
+        assert_eq!(rules.len(), 3);
+        assert_eq!(
+            rules[0].match_rule,
+            RuleMatch::Domain {
+                pattern: "^.+\\.example\\.com$".into(),
+            }
+        );
+        assert_eq!(
+            rules[1].match_rule,
+            RuleMatch::Domain {
+                pattern: "^example\\.com$".into(),
+            }
+        );
+        assert_eq!(
+            rules[2].match_rule,
+            RuleMatch::App {
+                pattern: "curl".into(),
+            }
+        );
+        let contents = fs::read_to_string(dir.join(CONFIG_FILE_NAME)).unwrap();
+        assert!(contents.contains("schema_version = 3"), "{contents}");
+        assert!(
+            !contents.contains("pattern = \".example.com\""),
+            "{contents}"
+        );
+        drop(store);
+        let reopened = Store::open(&dir).unwrap();
+        assert_eq!(reopened.rules(), rules);
         let _ = fs::remove_dir_all(&dir);
     }
 

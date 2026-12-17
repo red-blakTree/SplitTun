@@ -567,7 +567,7 @@
             type="text"
             bind:value={form.pattern}
             placeholder={form.matchType === 'domain'
-              ? 'example.com 或 .example.com'
+              ? '正则表达式，例如 ^.+\\.example\\.com$'
               : '/usr/bin/curl 或 curl'}
             autocomplete="off"
             spellcheck="false"
@@ -576,7 +576,7 @@
           />
           <span class="hint">
             {form.matchType === 'domain'
-              ? 'domain：不带前导点匹配精确域名；带前导点匹配其子域名。'
+              ? 'domain：Rust 正则表达式，对规范化后的域名做整串匹配且忽略大小写；例如 ^.+\\.example\\.com$ 匹配 example.com 的子域名（不含 example.com 本身）。'
               : 'app：不带斜杠匹配可执行文件名；以 / 开头按绝对路径匹配，且仅对经 splitun-launch 启动的进程生效。'}
           </span>
         </label>

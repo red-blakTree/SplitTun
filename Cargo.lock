@@ -1605,6 +1605,7 @@ dependencies = [
  "libc",
  "netlink-packet-route",
  "rand 0.9.5",
+ "regex",
  "rtnetlink",
  "serde",
  "serde_json",
