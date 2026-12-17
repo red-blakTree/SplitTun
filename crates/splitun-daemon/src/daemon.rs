@@ -1502,14 +1502,22 @@ mod tests {
         fn shutdown(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
             let failures = std::sync::Arc::clone(&self.shutdown_failures);
             Box::pin(async move {
-                if failures
-                    .fetch_update(
-                        std::sync::atomic::Ordering::SeqCst,
-                        std::sync::atomic::Ordering::SeqCst,
-                        |remaining| remaining.checked_sub(1),
-                    )
-                    .is_ok()
-                {
+                let mut remaining = failures.load(Ordering::SeqCst);
+                let should_fail = loop {
+                    if remaining == 0 {
+                        break false;
+                    }
+                    match failures.compare_exchange(
+                        remaining,
+                        remaining - 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break true,
+                        Err(actual) => remaining = actual,
+                    }
+                };
+                if should_fail {
                     Err("fake cleanup failure".into())
                 } else {
                     Ok(())

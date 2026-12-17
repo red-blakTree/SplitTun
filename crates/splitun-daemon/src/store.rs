@@ -460,7 +460,7 @@ fn decode_key(key: &str) -> Result<Zeroizing<Vec<u8>>, String> {
 }
 
 fn zeroize_secrets(secrets: &mut BTreeMap<String, String>) {
-    for (_, value) in secrets.iter_mut() {
+    for value in secrets.values_mut() {
         value.zeroize();
     }
 }
