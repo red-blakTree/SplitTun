@@ -1,0 +1,92 @@
+name: RPM
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "packaging/rpm/**"
+      - "systemd/**"
+      - ".github/workflows/rpm.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rpm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rpm:
+    name: Build RPM
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install RPM build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            rpm build-essential pkg-config libopenconnect-dev clang libclang-dev cpio
+
+      - name: Determine version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          spec_version="$(sed -n 's/^Version:[[:space:]]*//p' packaging/rpm/splitun.spec | head -n 1 | tr -d '[:space:]')"
+          if [ -z "$cargo_version" ] || [ -z "$spec_version" ]; then
+            echo "failed to read version from Cargo.toml or splitun.spec" >&2
+            exit 1
+          fi
+          if [ "$cargo_version" != "$spec_version" ]; then
+            echo "Version mismatch: Cargo.toml=$cargo_version spec=$spec_version" >&2
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [ "$tag_version" != "$cargo_version" ]; then
+              echo "Tag ${GITHUB_REF_NAME} does not match version ${cargo_version}" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$spec_version" >> "$GITHUB_OUTPUT"
+
+      - name: Build RPM
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          rpmbuild_dir="$PWD/rpmbuild"
+          mkdir -p "$rpmbuild_dir"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+          cp packaging/rpm/splitun.spec "$rpmbuild_dir/SPECS/splitun.spec"
+          git archive --format=tar.gz \
+            --prefix="splitun-${VERSION}/" \
+            -o "$rpmbuild_dir/SOURCES/splitun-${VERSION}.tar.gz" HEAD
+          rpmbuild -ba --nodeps --define "_topdir $rpmbuild_dir" "$rpmbuild_dir/SPECS/splitun.spec"
+          echo "--- built packages ---"
+          find "$rpmbuild_dir/RPMS" "$rpmbuild_dir/SRPMS" -type f -name '*.rpm' -print
+
+      - name: Inspect RPM
+        shell: bash
+        run: |
+          set -euo pipefail
+          rpm -qip rpmbuild/RPMS/*/*.rpm
+          rpm -qpl rpmbuild/RPMS/*/*.rpm
+
+      - name: Upload RPM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: splitun-rpm-${{ steps.version.outputs.version }}
+          path: |
+            rpmbuild/RPMS/*/*.rpm
+            rpmbuild/SRPMS/*.src.rpm
+          if-no-files-found: error
