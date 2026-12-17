@@ -78,6 +78,12 @@ pub struct NftPlan {
     /// While true, traffic matched by VPN rules is dropped instead of marked
     /// (kill switch while the tunnel is connecting or reconnecting).
     pub kill_switch: bool,
+    /// Tunnel IPv4 address used to correct the source address of marked
+    /// packets. Sockets choose their source before the output hook runs, so
+    /// packets marked only in nftables would still carry the physical
+    /// interface's address; SNAT makes the VPN peer see the tunnel address
+    /// and conntrack translates replies back to the socket.
+    pub snat_source: Option<Ipv4Addr>,
 }
 /// State installed for one tunnel session; removed when the session ends.
 #[derive(Clone)]
@@ -87,6 +93,12 @@ pub struct AppliedTunnel {
     prefix_len: u8,
     route: RouteMessage,
     rule: RuleMessage,
+}
+
+impl AppliedTunnel {
+    pub fn address(&self) -> Ipv4Addr {
+        self.address
+    }
 }
 
 pub struct Net {
@@ -341,7 +353,16 @@ pub fn render_nft_ruleset(plan: &NftPlan) -> String {
         };
         script.push_str(&render_term(&matcher, rule.action, plan.kill_switch));
     }
-    script.push_str("    }\n}\n");
+    script.push_str("    }\n");
+    if let Some(source) = plan.snat_source {
+        script.push_str("    chain postrouting {\n");
+        script.push_str("        type nat hook postrouting priority srcnat; policy accept;\n");
+        script.push_str(&format!(
+            "        meta mark 0x{FWMARK:x} snat to {source}\n"
+        ));
+        script.push_str("    }\n");
+    }
+    script.push_str("}\n");
 
     script.push_str(&format!("table ip6 {NFT_TABLE} {{\n"));
     for rule in &rules {
@@ -610,6 +631,7 @@ mod tests {
                 IpAddr::V6("2001:db8::1".parse().unwrap()),
             ],
             kill_switch: false,
+            snat_source: None,
         };
         let script = render_nft_ruleset(&plan);
         assert!(script.starts_with("destroy table ip splitun\n"), "{script}");
@@ -645,6 +667,24 @@ mod tests {
         assert!(!script.contains("elements"), "{script}");
         assert!(!script.contains("accept\n"), "{script}");
         assert!(script.contains("chain output"), "{script}");
+        assert!(!script.contains("postrouting"), "{script}");
+    }
+
+    #[test]
+    fn marked_traffic_is_snated_to_the_tunnel_address() {
+        let plan = NftPlan {
+            snat_source: Some(Ipv4Addr::new(10, 21, 117, 29)),
+            ..NftPlan::default()
+        };
+        let script = render_nft_ruleset(&plan);
+        assert!(
+            script.contains("type nat hook postrouting priority srcnat"),
+            "{script}"
+        );
+        assert!(
+            script.contains("meta mark 0x53 snat to 10.21.117.29"),
+            "{script}"
+        );
     }
 
     #[test]
@@ -684,6 +724,7 @@ mod tests {
             ],
             bypass: Vec::new(),
             kill_switch: true,
+            snat_source: None,
         };
         let script = render_nft_ruleset(&plan);
         assert!(

@@ -223,8 +223,15 @@ impl NetworkSession {
             }
         };
         let bypass = bypass_addresses(state.tunnel.as_ref());
-        let plan = match build_nft_plan(&policy, &desired, &desired_ipv6, &new_dirs, &bypass, true)
-        {
+        let plan = match build_nft_plan(
+            &policy,
+            &desired,
+            &desired_ipv6,
+            &new_dirs,
+            &bypass,
+            true,
+            None,
+        ) {
             Ok(plan) => plan,
             Err(error) => {
                 let failures = rollback_new_cgroups(&self.cgroups, &BTreeMap::new(), &new_dirs);
@@ -293,6 +300,7 @@ impl NetworkSession {
             &state.cgroup_dirs,
             &bypass_for(server_ip, &transport_addrs),
             false,
+            state.applied.as_ref().map(AppliedTunnel::address),
         ) {
             Ok(plan) => plan,
             Err(error) => {
@@ -371,6 +379,7 @@ impl NetworkSession {
             &state.cgroup_dirs,
             &bypass_for(server_ip, &transport_addrs),
             false,
+            state.applied.as_ref().map(AppliedTunnel::address),
         ) {
             Ok(plan) => plan,
             Err(error) => {
@@ -448,6 +457,7 @@ impl NetworkSession {
             &state.cgroup_dirs,
             &bypass,
             true,
+            None,
         )?;
         drop(state);
         net::apply_nft(&plan).await?;
@@ -481,6 +491,7 @@ impl NetworkSession {
                 &new_dirs,
                 &bypass_addresses(state.tunnel.as_ref()),
                 state.degraded,
+                state.applied.as_ref().map(AppliedTunnel::address),
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -667,6 +678,7 @@ impl NetworkSession {
                 &state.cgroup_dirs,
                 &bypass_addresses(state.tunnel.as_ref()),
                 state.degraded,
+                state.applied.as_ref().map(AppliedTunnel::address),
             )?;
             drop(state);
             net::apply_nft(&plan).await?;
@@ -811,6 +823,7 @@ impl NetworkSession {
                 &state.cgroup_dirs,
                 &bypass_addresses(state.tunnel.as_ref()),
                 state.degraded,
+                state.applied.as_ref().map(AppliedTunnel::address),
             )?;
             drop(state);
             net::apply_nft(&plan).await?;
@@ -1080,6 +1093,7 @@ fn build_kill_switch_plan(state: &SessionState) -> Result<NftPlan, String> {
         &state.cgroup_dirs,
         &bypass,
         true,
+        None,
     )
 }
 
@@ -1447,6 +1461,7 @@ fn build_nft_plan(
     cgroup_dirs: &BTreeMap<u32, String>,
     bypass: &[IpAddr],
     kill_switch: bool,
+    snat_source: Option<Ipv4Addr>,
 ) -> Result<NftPlan, String> {
     let mut rules = Vec::with_capacity(policy.compiled_rules().len());
     for rule in policy.compiled_rules() {
@@ -1490,6 +1505,7 @@ fn build_nft_plan(
         rules,
         bypass: bypass.to_vec(),
         kill_switch,
+        snat_source,
     })
 }
 
@@ -1961,7 +1977,8 @@ mod tests {
         .unwrap();
         let sets = BTreeMap::from([(20, BTreeSet::from([Ipv4Addr::new(192, 0, 2, 1)]))]);
         let cgroups = BTreeMap::from([(10, "g1_p10".to_string())]);
-        let plan = build_nft_plan(&policy, &sets, &empty_ipv6(), &cgroups, &[], false).unwrap();
+        let plan =
+            build_nft_plan(&policy, &sets, &empty_ipv6(), &cgroups, &[], false, None).unwrap();
         assert_eq!(plan.rules.len(), 3);
         assert_eq!(plan.rules[0].priority, 10);
         assert_eq!(
@@ -1987,6 +2004,22 @@ mod tests {
     }
 
     #[test]
+    fn nft_plan_carries_the_tunnel_source_for_marked_traffic() {
+        let source = Ipv4Addr::new(10, 21, 117, 29);
+        let plan = build_nft_plan(
+            &Policy::default(),
+            &BTreeMap::new(),
+            &empty_ipv6(),
+            &BTreeMap::new(),
+            &[],
+            false,
+            Some(source),
+        )
+        .unwrap();
+        assert_eq!(plan.snat_source, Some(source));
+    }
+
+    #[test]
     fn kill_switch_plan_is_marked_and_keeps_ipv6_drop() {
         let policy = Policy::new(&[Rule {
             match_rule: RuleMatch::Domain {
@@ -2004,6 +2037,7 @@ mod tests {
             &BTreeMap::new(),
             &[],
             true,
+            None,
         )
         .unwrap();
         assert!(plan.kill_switch);
@@ -2036,6 +2070,7 @@ mod tests {
             &BTreeMap::new(),
             &[],
             false,
+            None,
         )
         .unwrap_err();
         assert!(error.contains("priority 10"), "{error}");
