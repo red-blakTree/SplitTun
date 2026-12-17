@@ -1,0 +1,15 @@
+[package]
+name = "splitun-openconnect"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+libc = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+zeroize = { workspace = true }
+
+[build-dependencies]
+bindgen = "0.73"
+cc = "1.0"
+pkg-config = "0.3"

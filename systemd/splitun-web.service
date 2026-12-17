@@ -1,0 +1,18 @@
+[Unit]
+Description=SplitTun Web management UI
+After=network.target splitun.socket
+Wants=splitun.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/splitun-web
+DynamicUser=yes
+SupplementaryGroups=splitun
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,26 @@
+[package]
+name = "splitun-daemon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aes-gcm = { workspace = true }
+anyhow = { workspace = true }
+base64 = { workspace = true }
+futures-util = { workspace = true }
+hickory-proto = { workspace = true }
+libc = { workspace = true }
+netlink-packet-route = { workspace = true }
+rtnetlink = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+socket2 = { workspace = true }
+splitun-openconnect = { path = "../splitun-openconnect" }
+splitun-protocol = { path = "../splitun-protocol" }
+toml = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tun = { workspace = true }
+zeroize = { workspace = true }

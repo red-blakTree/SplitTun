@@ -1,0 +1,15 @@
+[Unit]
+Description=SplitTun VPN daemon
+Requires=splitun.socket
+After=splitun.socket network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/splitun/splitun-daemon
+Restart=no
+User=root
+Group=root
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes

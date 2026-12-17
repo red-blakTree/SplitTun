@@ -1,0 +1,13 @@
+[Unit]
+Description=SplitTun control socket
+
+[Socket]
+ListenStream=/run/splitun/control.sock
+FileDescriptorName=control
+SocketUser=root
+SocketGroup=splitun
+SocketMode=0660
+DirectoryMode=0750
+
+[Install]
+WantedBy=sockets.target

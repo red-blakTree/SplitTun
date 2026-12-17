@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/splitun-protocol",
+    "crates/splitun-openconnect",
+    "crates/splitun-daemon",
+    "crates/splitun-web",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1.0"
+aes-gcm = "0.10"
+argon2 = "0.5"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+futures-util = "0.3"
+hickory-proto = "0.26"
+libc = "0.2"
+netlink-packet-route = "0.34"
+rand = "0.9"
+rtnetlink = "0.24"
+rust-embed = "8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+socket2 = "0.6"
+thiserror = "2.0"
+toml = "0.8"
+tokio = { version = "1.54", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "process",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry"] }
+tun = "0.8"
+zeroize = "1.9"

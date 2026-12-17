@@ -1,0 +1,267 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { errorMessage, getSystem, type SystemInfo } from '../lib/api';
+  import { connectionStateLabel } from '../lib/format';
+  import Icon from '../lib/Icon.svelte';
+  import VaultPanel from '../lib/VaultPanel.svelte';
+
+  let system = $state<SystemInfo | null>(null);
+  let loading = $state(true);
+  let error = $state<string | null>(null);
+
+  async function load() {
+    loading = true;
+    error = null;
+    try {
+      system = await getSystem();
+    } catch (err) {
+      error = errorMessage(err);
+    } finally {
+      loading = false;
+    }
+  }
+
+  onMount(() => {
+    void load();
+  });
+
+  function stateBadgeClass(state: string): string {
+    switch (state) {
+      case 'connected':
+        return 'badge-success';
+      case 'connecting':
+      case 'reconnecting':
+        return 'badge-info';
+      case 'disconnecting':
+        return 'badge-warning';
+      default:
+        return 'badge-neutral';
+    }
+  }
+</script>
+
+<div class="page">
+  <header class="page-header">
+    <div class="page-header-main">
+      <h1 class="page-title">设置</h1>
+      <p class="page-subtitle">查看 system 信息，管理 Vault 主密码，并了解记住密码的行为。</p>
+    </div>
+    <div class="page-actions">
+      <button class="btn" type="button" onclick={() => void load()} disabled={loading}>
+        {#if loading}
+          <span class="spinner spinner-sm"></span>
+        {:else}
+          <Icon name="refresh" size={15} />
+        {/if}
+        刷新
+      </button>
+    </div>
+  </header>
+
+  <VaultPanel />
+
+  <section class="card" aria-labelledby="system-info-title">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title" id="system-info-title">系统信息</h2>
+        <p class="card-subtitle">数据来自 <code>GET /api/v1/system</code>，仅在打开本页或点击刷新时读取。</p>
+      </div>
+    </div>
+
+    {#if error}
+      <div class="banner banner-error" role="alert">
+        <span class="banner-icon"><Icon name="alert" size={16} /></span>
+        <span class="banner-text">读取系统信息失败：{error}</span>
+        <button type="button" class="btn btn-sm btn-ghost" onclick={() => void load()}>重试</button>
+      </div>
+    {:else if !system}
+      <div class="loading-block" role="status">
+        <span class="spinner"></span>
+        正在读取系统信息…
+      </div>
+    {:else}
+      <dl class="info-grid">
+        <div class="info-item">
+          <dt>连接状态</dt>
+          <dd>
+            <span class="badge {stateBadgeClass(system.state)}">
+              <span class="status-dot"></span>
+              {connectionStateLabel(system.state)}
+            </span>
+          </dd>
+        </div>
+        <div class="info-item">
+          <dt>Web 版本</dt>
+          <dd class="mono">{system.web_version}</dd>
+        </div>
+        <div class="info-item">
+          <dt>daemon 协议版本</dt>
+          <dd class="mono">{system.protocol_version}</dd>
+        </div>
+        <div class="info-item">
+          <dt>Kill switch</dt>
+          <dd>
+            {#if system.kill_switch}
+              <span class="badge badge-success">已开启</span>
+            {:else}
+              <span class="badge badge-neutral">未开启</span>
+            {/if}
+          </dd>
+        </div>
+        <div class="info-item">
+          <dt>清理挂起</dt>
+          <dd>
+            {#if system.cleanup_pending}
+              <span class="badge badge-warning">有清理任务待完成</span>
+            {:else}
+              <span class="badge badge-neutral">无</span>
+            {/if}
+          </dd>
+        </div>
+        <div class="info-item">
+          <dt>Vault 状态</dt>
+          <dd>
+            {#if system.vault_locked}
+              <span class="badge badge-neutral"><Icon name="lock" size={12} />已锁定</span>
+            {:else}
+              <span class="badge badge-success"><Icon name="unlock" size={12} />已解锁</span>
+            {/if}
+          </dd>
+        </div>
+        <div class="info-item field-full">
+          <dt>daemon socket</dt>
+          <dd class="mono break-all">{system.daemon_socket}</dd>
+        </div>
+        <div class="info-item field-full">
+          <dt>清理错误</dt>
+          <dd>
+            {#if system.cleanup_errors.length === 0}
+              <span class="muted">无</span>
+            {:else}
+              <div class="banner banner-error">
+                <span class="banner-icon"><Icon name="alert" size={16} /></span>
+                <ul class="cleanup-errors">
+                  {#each system.cleanup_errors as item, index (index)}
+                    <li>{item}</li>
+                  {/each}
+                </ul>
+              </div>
+            {/if}
+          </dd>
+        </div>
+      </dl>
+    {/if}
+  </section>
+
+  <section class="card" aria-labelledby="vault-help-title">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title" id="vault-help-title">主密码与记住密码</h2>
+        <p class="card-subtitle">密码只提交给本机 splitun-web / daemon，不会写入浏览器存储。</p>
+      </div>
+    </div>
+    <ul class="notes">
+      <li>
+        <strong>主密码（Vault）</strong>用于在 daemon 端派生加密密钥（Argon2id），
+        加密保存勾选了“记住密码”的 VPN 密码。主密码本身不落盘，也不写入日志。
+      </li>
+      <li>
+        <strong>解锁与自动锁定</strong>：解锁成功后，splitun-web 只在内存中缓存派生密钥，
+        自解锁成功起<strong>绝对 300 秒</strong>后清零；点击“立即锁定”会立刻清零。
+        页面上的倒计时由解锁时刻计算，不会因操作而延长；到达 0 后界面回到锁定状态。
+      </li>
+      <li>
+        <strong>记住密码</strong>：profile 打开“记住密码”且 Vault 已解锁时，保存 profile 后会把密码
+        提交给 daemon 加密保存。连接时若不输入密码，daemon 只在 Vault 已解锁且存在已保存密码时解密使用；
+        否则需要本次输入密码。删除带有已保存密码的 profile 也需要先解锁 Vault。
+      </li>
+      <li>
+        <strong>仅本次使用的密码</strong>：新建/编辑或连接时输入的密码只随本次请求发送，
+        不写入 localStorage / sessionStorage，也不会由前端保存派生密钥。
+      </li>
+      <li>
+        <strong>本机访问</strong>：splitun-web 仅监听 127.0.0.1，接口通过 HttpOnly 会话 cookie
+        认证，写操作还会校验 Origin / Host。空闲时前端不会轮询 daemon。
+      </li>
+    </ul>
+  </section>
+</div>
+
+<style>
+  .info-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0;
+    margin: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+  }
+
+  .info-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+    min-width: 0;
+  }
+
+  .info-item:nth-child(odd):not(.field-full) {
+    border-right: 1px solid var(--border);
+  }
+
+  .info-item:last-child {
+    border-bottom: 0;
+  }
+
+  .info-grid dt {
+    color: var(--text-muted);
+    font-size: 12px;
+  }
+
+  .info-grid dd {
+    margin: 0;
+    color: var(--text);
+    font-size: 13.5px;
+    overflow-wrap: anywhere;
+  }
+
+  .info-grid dd .badge {
+    font-size: 12px;
+  }
+
+  .cleanup-errors {
+    margin: 0;
+    padding-left: 18px;
+    line-height: 1.65;
+    overflow-wrap: anywhere;
+  }
+
+  .notes {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin: 0;
+    padding-left: 20px;
+    color: var(--text-secondary);
+    font-size: 13.5px;
+    line-height: 1.7;
+  }
+
+  .notes strong {
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  @media (max-width: 640px) {
+    .info-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .info-item,
+    .info-item:nth-child(odd):not(.field-full) {
+      border-right: 0;
+    }
+  }
+</style>
