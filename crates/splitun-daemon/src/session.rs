@@ -844,7 +844,7 @@ impl NetworkSession {
         if domains.is_empty() {
             return Ok(());
         }
-        let mut errors = Vec::new();
+        let mut failures = 0usize;
         for domain in domains
             .into_iter()
             .filter(|domain| transport_host.as_deref() != Some(domain.as_str()))
@@ -870,7 +870,7 @@ impl NetworkSession {
                 .collect();
             match dns::resolve_answer(&domain, RecordType::A, &marked_servers).await {
                 Ok(answer) => {
-                    if let Err(error) = self
+                    if self
                         .record_dns_answer(
                             &domain,
                             RuleAction::Vpn,
@@ -879,17 +879,18 @@ impl NetworkSession {
                             &answer,
                         )
                         .await
+                        .is_err()
                     {
-                        errors.push(format!("{domain}: {error}"));
+                        failures += 1;
                     }
                 }
-                Err(error) => errors.push(format!("{domain}: {error}")),
+                Err(_) => failures += 1,
             }
         }
-        if errors.is_empty() {
+        if failures == 0 {
             Ok(())
         } else {
-            Err(errors.join("; "))
+            Err(format!("{failures} queries failed"))
         }
     }
 }
@@ -1000,10 +1001,7 @@ fn recheck_resolver_locked(state: &mut SessionState) -> Result<(), String> {
     match resolver::recheck_system_resolv_conf(*address.ip()) {
         Ok(None) => Ok(()),
         Ok(Some(takeover)) => {
-            tracing::info!(
-                upstreams = ?takeover.upstreams,
-                "resolver configuration was changed externally; takeover re-applied"
-            );
+            tracing::info!("resolver configuration was changed externally; takeover re-applied");
             if let Some(tunnel) = state.tunnel.as_mut() {
                 tunnel.direct_dns = takeover.upstreams;
             }
@@ -1026,7 +1024,7 @@ fn vpn_dns_servers(config: &TunnelConfig) -> Vec<IpAddr> {
         match address {
             IpAddr::V4(_) => servers.push(*address),
             IpAddr::V6(_) => {
-                tracing::warn!("ignoring IPv6 VPN DNS server {address}: tunnel IPv6 is disabled");
+                tracing::warn!("ignoring IPv6 VPN DNS server: tunnel IPv6 is disabled");
             }
         }
     }

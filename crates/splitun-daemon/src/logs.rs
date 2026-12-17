@@ -94,7 +94,16 @@ impl LogHub {
             fs::create_dir_all(parent)
                 .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
         }
-        let existing = fs::read_to_string(path).unwrap_or_default();
+        // Older log files may contain libopenconnect messages (server URLs,
+        // hostnames and IP addresses) or DNS domains. Drop that history once
+        // when the privacy-preserving format is first used.
+        let privacy_marker = path.with_extension("jsonl.privacy-v2");
+        let legacy_history = !privacy_marker.exists();
+        let existing = if legacy_history {
+            String::new()
+        } else {
+            fs::read_to_string(path).unwrap_or_default()
+        };
         let mut entries: Vec<LogEntry> = existing
             .lines()
             .filter_map(|line| serde_json::from_str::<LogEntry>(line).ok())
@@ -113,7 +122,7 @@ impl LogHub {
                 .mode(0o600)
                 .open(path)
                 .map_err(|error| format!("failed to open {}: {error}", path.display()))?;
-            if should_trim {
+            if should_trim || legacy_history {
                 file.set_len(0)
                     .map_err(|error| format!("failed to truncate {}: {error}", path.display()))?;
                 for entry in &entries {
@@ -123,6 +132,23 @@ impl LogHub {
                         .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
                 }
             }
+        }
+        if legacy_history {
+            let mut marker = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&privacy_marker)
+                .map_err(|error| {
+                    format!(
+                        "failed to create log privacy marker {}: {error}",
+                        privacy_marker.display()
+                    )
+                })?;
+            marker.write_all(b"privacy-v2\n").map_err(|error| {
+                format!("failed to write {}: {error}", privacy_marker.display())
+            })?;
         }
         let file = OpenOptions::new()
             .append(true)
@@ -244,6 +270,13 @@ fn is_sensitive(name: &str) -> bool {
         || name.contains("vault_key")
         || name.contains("master_key")
         || name.contains("token")
+        || name.contains("domain")
+        || name.contains("hostname")
+        || name.contains("server_url")
+        || name.contains("url")
+        || name.contains("upstreams")
+        || name.contains("address")
+        || name.contains("username")
 }
 
 impl<S: Subscriber> Layer<S> for LogHubLayer {
@@ -290,7 +323,9 @@ mod tests {
         assert!(is_sensitive("password"));
         assert!(is_sensitive("vault_key"));
         assert!(is_sensitive("auth_token"));
-        assert!(!is_sensitive("domain"));
+        assert!(is_sensitive("domain"));
+        assert!(is_sensitive("server_url"));
+        assert!(is_sensitive("upstreams"));
     }
 
     #[test]
@@ -312,6 +347,42 @@ mod tests {
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].message, "persisted message");
         assert!(reloaded.recent(10)[0].seq >= 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_log_history_is_discarded_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "splitun-logs-legacy-history-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("daemon.jsonl");
+        let legacy = LogEntry {
+            seq: 1,
+            timestamp_ms: 0,
+            level: "INFO".into(),
+            target: "openconnect".into(),
+            message: "Connected to 203.0.113.1:443".into(),
+        };
+        fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string(&legacy).unwrap()),
+        )
+        .unwrap();
+
+        let hub = LogHub::new();
+        hub.init_persistence(&path, 10).unwrap();
+        assert!(hub.recent(10).is_empty());
+        hub.push("INFO", "test", "safe message".into());
+        drop(hub);
+
+        let reloaded = LogHub::new();
+        reloaded.init_persistence(&path, 10).unwrap();
+        let recent = reloaded.recent(10);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].message, "safe message");
         let _ = fs::remove_dir_all(&dir);
     }
 }

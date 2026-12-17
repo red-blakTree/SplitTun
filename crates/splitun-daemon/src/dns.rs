@@ -655,8 +655,8 @@ fn build_response(message: &Message, response_code: ResponseCode) -> Option<Vec<
 async fn handle_query(session: &Arc<NetworkSession>, raw: &[u8]) -> Option<Vec<u8>> {
     let message = match Message::from_vec(raw) {
         Ok(message) => message,
-        Err(error) => {
-            tracing::debug!("malformed DNS query: {error}");
+        Err(_) => {
+            tracing::debug!("malformed DNS query");
             return formerr_from_raw(raw);
         }
     };
@@ -694,7 +694,7 @@ async fn handle_query(session: &Arc<NetworkSession>, raw: &[u8]) -> Option<Vec<u
             match forward_marked(&question, &targets, DNS_TIMEOUT).await {
                 Ok(response) => match inspect_answer(&response) {
                     Ok(answer) => {
-                        if let Err(error) = session
+                        if session
                             .record_dns_answer(
                                 &domain,
                                 route.action,
@@ -703,25 +703,17 @@ async fn handle_query(session: &Arc<NetworkSession>, raw: &[u8]) -> Option<Vec<u
                                 &answer,
                             )
                             .await
+                            .is_err()
                         {
-                            tracing::warn!(
-                                domain = %domain,
-                                "failed to update IPv6 drop set: {error}"
-                            );
+                            tracing::warn!("failed to update IPv6 drop set");
                         }
                     }
-                    Err(error) => {
-                        tracing::warn!(
-                            domain = %domain,
-                            "failed to inspect AAAA answer for the IPv6 drop set: {error}"
-                        );
+                    Err(_) => {
+                        tracing::warn!("failed to inspect AAAA answer for the IPv6 drop set");
                     }
                 },
-                Err(error) => {
-                    tracing::debug!(
-                        domain = %domain,
-                        "AAAA learning query through VPN DNS failed: {error}"
-                    );
+                Err(_) => {
+                    tracing::debug!("AAAA learning query through VPN DNS failed");
                 }
             }
         }
@@ -729,7 +721,6 @@ async fn handle_query(session: &Arc<NetworkSession>, raw: &[u8]) -> Option<Vec<u
     }
     if route.upstreams.is_empty() {
         tracing::warn!(
-            domain = %domain,
             action = ?route.action,
             "no DNS upstream server available for query"
         );
@@ -749,18 +740,15 @@ async fn handle_query(session: &Arc<NetworkSession>, raw: &[u8]) -> Option<Vec<u
         Ok(response) => {
             let response_message = match Message::from_vec(&response) {
                 Ok(message) => message,
-                Err(error) => {
-                    tracing::warn!(
-                        domain = %domain,
-                        "upstream returned an invalid DNS response: {error}"
-                    );
+                Err(_) => {
+                    tracing::warn!("upstream returned an invalid DNS response");
                     return build_response(&message, ResponseCode::ServFail);
                 }
             };
             if response_message.metadata.response_code == ResponseCode::NoError && route.track {
                 match inspect_answer(&response) {
                     Ok(answer) => {
-                        if let Err(error) = session
+                        if session
                             .record_dns_answer(
                                 &domain,
                                 route.action,
@@ -769,18 +757,16 @@ async fn handle_query(session: &Arc<NetworkSession>, raw: &[u8]) -> Option<Vec<u
                                 &answer,
                             )
                             .await
+                            .is_err()
                         {
-                            tracing::warn!(
-                                domain = %domain,
-                                "failed to update split-tunnel DNS state: {error}"
-                            );
+                            tracing::warn!("failed to update split-tunnel DNS state");
                             if route.action == RuleAction::Vpn {
                                 return build_response(&message, ResponseCode::ServFail);
                             }
                         }
                     }
-                    Err(error) => {
-                        tracing::warn!(domain = %domain, "failed to inspect DNS response: {error}");
+                    Err(_) => {
+                        tracing::warn!("failed to inspect DNS response");
                         return build_response(&message, ResponseCode::ServFail);
                     }
                 }
@@ -789,11 +775,8 @@ async fn handle_query(session: &Arc<NetworkSession>, raw: &[u8]) -> Option<Vec<u
                 match sanitize_vpn_response(&response) {
                     Ok(Some(sanitized)) => Some(sanitized),
                     Ok(None) => Some(response),
-                    Err(error) => {
-                        tracing::warn!(
-                            domain = %domain,
-                            "failed to sanitize VPN DNS response: {error}"
-                        );
+                    Err(_) => {
+                        tracing::warn!("failed to sanitize VPN DNS response");
                         build_response(&message, ResponseCode::ServFail)
                     }
                 }
@@ -801,8 +784,8 @@ async fn handle_query(session: &Arc<NetworkSession>, raw: &[u8]) -> Option<Vec<u
                 Some(response)
             }
         }
-        Err(error) => {
-            tracing::warn!(domain = %domain, action = ?route.action, "DNS query failed: {error}");
+        Err(_) => {
+            tracing::warn!(action = ?route.action, "DNS query failed");
             build_response(&message, ResponseCode::ServFail)
         }
     }

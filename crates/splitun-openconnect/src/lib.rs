@@ -543,29 +543,16 @@ fn context_from<'a>(privdata: *mut c_void) -> Option<&'a CallbackContext> {
 /// Log entry point used by the C progress shim.
 ///
 /// # Safety
-/// `message` must be a valid NUL-terminated string for the duration of the call.
+/// Arguments may be null or arbitrary; this function does not dereference them.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splitun_oc_log(
-    privdata: *mut c_void,
-    level: c_int,
-    message: *const c_char,
+    _privdata: *mut c_void,
+    _level: c_int,
+    _message: *const c_char,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        let _ = privdata;
-        if message.is_null() {
-            return;
-        }
-        let Ok(message) = unsafe { CStr::from_ptr(message) }.to_str() else {
-            return;
-        };
-        let message = message.trim_end();
-        match level {
-            0 => tracing::error!(target: "openconnect", "{message}"),
-            1 => tracing::info!(target: "openconnect", "{message}"),
-            2 => tracing::debug!(target: "openconnect", "{message}"),
-            _ => tracing::trace!(target: "openconnect", "{message}"),
-        }
-    }));
+    // Intentionally do not forward libopenconnect's progress messages to the
+    // log pipeline: they contain server URLs, hostnames and IP addresses. The
+    // daemon records higher-level connection state without destinations.
 }
 
 unsafe fn cstr_option(ptr: *const c_char) -> Option<String> {
