@@ -56,6 +56,13 @@ impl EventHub {
             .clone()
     }
 
+    fn clear_snapshot(&self) {
+        *self
+            .cached
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
     pub fn publish(&self, state: DaemonState) {
         *self
             .cached
@@ -128,16 +135,13 @@ impl EventHub {
         self.wake.notified().await;
     }
 
-    fn end_connect(&self, succeeded: bool) {
+    fn end_connect(&self, _succeeded: bool) {
         let mut control = self.lock_control();
         control.pending_connects = control.pending_connects.saturating_sub(1);
         drop(control);
-        // A successful connect moves the daemon out of idle; the pump will see
-        // the non-idle snapshot itself. Only a failed (or cancelled) connect
-        // wakes the pump to re-check an idle snapshot immediately.
-        if !succeeded {
-            self.wake.notify_one();
-        }
+        // Re-check the last observed state even after a successful connect: the
+        // daemon may have returned to idle before this hold was released.
+        self.wake.notify_one();
     }
 
     fn claim_pump(control: &mut PumpControl) -> u64 {
@@ -200,6 +204,7 @@ async fn run_pump(daemon: DaemonClient, hub: EventHub, generation: u64) {
     let mut subscription = match StateSubscription::open(&daemon).await {
         Ok(subscription) => subscription,
         Err(_) => {
+            hub.clear_snapshot();
             hub.finish_pump(generation);
             return;
         }
@@ -217,7 +222,10 @@ async fn run_pump(daemon: DaemonClient, hub: EventHub, generation: u64) {
                         break;
                     }
                 }
-                Ok(None) | Err(_) => break,
+                Ok(None) | Err(_) => {
+                    hub.clear_snapshot();
+                    break;
+                }
             },
             _ = hub.wait_for_wake() => {
                 if let Some(state) = last_state.as_ref()
@@ -287,6 +295,11 @@ mod tests {
         drop(hold);
         assert!(hub.pump_should_stop(generation, &idle));
         hub.finish_pump(generation);
+        let (hold, generation) = hub.begin_connect();
+        let generation = generation.expect("a successful connect must release an idle pump");
+        hold.succeed();
+        assert!(hub.pump_should_stop(generation, &idle));
+        hub.finish_pump(generation);
     }
 
     #[tokio::test]
@@ -342,6 +355,49 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(!hub.is_pump_running());
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&socket);
+    }
+    #[tokio::test]
+    async fn pump_clears_snapshot_when_daemon_closes() {
+        let socket = temp_socket("pump-close");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let mut stream = reader.into_inner();
+            for response in [
+                ControlResponse::ok(),
+                ControlResponse::state(sample_state(ConnectionState::Connected)),
+            ] {
+                let mut bytes = serde_json::to_vec(&response).unwrap();
+                bytes.push(b'\n');
+                stream.write_all(&bytes).await.unwrap();
+            }
+            stream.flush().await.unwrap();
+        });
+
+        let client = DaemonClient::new(socket.clone()).with_timeout(Duration::from_secs(2));
+        let hub = EventHub::new();
+        let mut receiver = hub.subscribe();
+        let generation = hub.start_pump().unwrap();
+        spawn_pump(client, hub.clone(), generation);
+
+        let connected = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(connected.connection.state, ConnectionState::Connected);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hub.is_pump_running() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!hub.is_pump_running());
+        assert!(hub.snapshot().is_none());
         server.await.unwrap();
         let _ = std::fs::remove_file(&socket);
     }

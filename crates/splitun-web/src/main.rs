@@ -52,6 +52,7 @@ async fn async_main(listen: SocketAddr, socket: PathBuf) -> anyhow::Result<()> {
         vault: Arc::new(Mutex::new(VaultCache::new())),
         sessions: Arc::new(Mutex::new(auth::SessionStore::new())),
         login_limiter: Arc::new(Mutex::new(auth::LoginLimiter::new())),
+        login_gate: Arc::new(tokio::sync::Semaphore::new(1)),
         edit_lock: Arc::new(tokio::sync::Mutex::new(())),
         events: EventHub::new(),
     };

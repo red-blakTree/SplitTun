@@ -29,7 +29,7 @@ pub const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 /// In-memory browser sessions with an absolute TTL and a hard capacity cap.
 #[derive(Default)]
 pub struct SessionStore {
-    issued: HashMap<String, Instant>,
+    issued: HashMap<String, (Instant, u64)>,
 }
 
 impl SessionStore {
@@ -37,38 +37,40 @@ impl SessionStore {
         Self::default()
     }
 
-    pub fn insert(&mut self, token: String) {
-        self.insert_at(token, Instant::now());
+    pub fn insert(&mut self, token: String, generation: u64) {
+        self.insert_at(token, generation, Instant::now());
     }
 
-    fn insert_at(&mut self, token: String, now: Instant) {
+    fn insert_at(&mut self, token: String, generation: u64, now: Instant) {
         self.issued
-            .retain(|_, issued| now.saturating_duration_since(*issued) < SESSION_TTL);
+            .retain(|_, (issued, _)| now.saturating_duration_since(*issued) < SESSION_TTL);
         self.issued.remove(&token);
         if self.issued.len() >= MAX_SESSIONS
             && let Some(oldest) = self
                 .issued
                 .iter()
-                .min_by_key(|(_, issued)| **issued)
+                .min_by_key(|(_, (issued, _))| *issued)
                 .map(|(token, _)| token.clone())
         {
             self.issued.remove(&oldest);
         }
-        self.issued.insert(token, now);
+        self.issued.insert(token, (now, generation));
     }
 
     pub fn remove(&mut self, token: &str) {
         self.issued.remove(token);
     }
 
-    pub fn contains(&mut self, token: &str) -> bool {
-        self.contains_at(token, Instant::now())
+    pub fn contains(&mut self, token: &str, generation: u64) -> bool {
+        self.contains_at(token, generation, Instant::now())
     }
 
-    fn contains_at(&mut self, token: &str, now: Instant) -> bool {
+    fn contains_at(&mut self, token: &str, generation: u64, now: Instant) -> bool {
         self.issued
-            .retain(|_, issued| now.saturating_duration_since(*issued) < SESSION_TTL);
-        self.issued.contains_key(token)
+            .retain(|_, (issued, _)| now.saturating_duration_since(*issued) < SESSION_TTL);
+        self.issued
+            .get(token)
+            .is_some_and(|(_, session_generation)| *session_generation == generation)
     }
 }
 
@@ -164,19 +166,21 @@ pub fn session_cookie(headers: &HeaderMap) -> Option<String> {
 /// A session is live only while its cookie is known and the cached unlock key
 /// has not expired.
 pub fn session_is_live(state: &AppState, session: &str) -> bool {
-    let known = state
+    let generation = {
+        let mut cache = state
+            .vault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.is_locked() {
+            return false;
+        }
+        cache.generation()
+    };
+    state
         .sessions
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .contains(session);
-    if !known {
-        return false;
-    }
-    !state
-        .vault
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .is_locked()
+        .contains(session, generation)
 }
 
 /// Middleware applied to every request: reject unexpected Host headers so a
@@ -194,21 +198,27 @@ pub async fn host_guard(State(state): State<AppState>, request: Request, next: N
 pub async fn auth_guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let headers = request.headers();
     let cookie = session_cookie(headers);
-    let cookie_ok = cookie.as_deref().is_some_and(|cookie| {
-        state
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(cookie)
-    });
-    let unlocked = {
+    let generation = {
         let mut cache = state
             .vault
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        !cache.is_locked()
+        if cache.is_locked() {
+            None
+        } else {
+            Some(cache.generation())
+        }
     };
-    if !cookie_ok || !unlocked {
+    let cookie_ok = cookie.as_deref().is_some_and(|cookie| {
+        generation.is_some_and(|generation| {
+            state
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(cookie, generation)
+        })
+    });
+    if !cookie_ok {
         return error_response(StatusCode::UNAUTHORIZED, "authentication required");
     }
 
@@ -271,24 +281,26 @@ mod tests {
     }
 
     #[test]
-    fn sessions_expire_after_ttl_and_are_capped() {
+    fn sessions_expire_after_ttl_are_capped_and_bound_to_generation() {
         let now = Instant::now();
         let mut store = SessionStore::new();
-        store.insert_at("old".into(), now);
-        assert!(store.contains_at("old", now + SESSION_TTL - Duration::from_secs(1)));
-        assert!(!store.contains_at("old", now + SESSION_TTL));
+        store.insert_at("old".into(), 1, now);
+        assert!(store.contains_at("old", 1, now + SESSION_TTL - Duration::from_secs(1)));
+        assert!(!store.contains_at("old", 2, now + SESSION_TTL - Duration::from_secs(1)));
+        assert!(!store.contains_at("old", 1, now + SESSION_TTL));
 
         let mut store = SessionStore::new();
         for index in 0..MAX_SESSIONS {
             store.insert_at(
                 format!("session-{index}"),
+                1,
                 now + Duration::from_millis(index as u64),
             );
         }
         let newest = now + Duration::from_millis(MAX_SESSIONS as u64);
-        store.insert_at("extra".into(), newest);
-        assert!(!store.contains_at("session-0", newest + Duration::from_millis(1)));
-        assert!(store.contains_at("extra", newest + Duration::from_millis(1)));
+        store.insert_at("extra".into(), 1, newest);
+        assert!(!store.contains_at("session-0", 1, newest + Duration::from_millis(1)));
+        assert!(store.contains_at("extra", 1, newest + Duration::from_millis(1)));
     }
 
     #[test]

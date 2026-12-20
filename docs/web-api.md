@@ -31,20 +31,24 @@ nosniff` 与 CSP（禁止内联脚本、外网资源）。
 
 ## 认证 / 会话
 
-- `GET /api/v1/auth/status`（不需要会话）→ `{"initialized":bool}`，用于决定登录页显示
-  “设置 SplitTun 密码”还是“输入 SplitTun 密码”。
+- `GET /api/v1/auth/status`（不需要会话）→ `{"initialized":bool,"has_secrets":bool}`。
+  `initialized` 表示密码库 verifier 已存在；`has_secrets` 表示已有密文（旧版 vault 可能
+  有密文但没有 verifier）。任一为 true 时登录页显示“输入 SplitTun 密码”。
 - `POST /api/v1/login`，body `{"password":"...","create":false}` →
   `{"ok":true,"expires_in_seconds":300}`，并设置 cookie。
-  - 尚未设置 SplitTun 密码时必须 `create=true` 且密码至少 8 个字符，否则返回 409/400；
-    `create=true` 只在未初始化时设置密码。
-  - 已初始化时校验密码，错误返回 401；密码不落盘、不写日志。
+  - 尚未设置任何密码（`initialized=false` 且 `has_secrets=false`）时必须 `create=true`
+    且密码至少 8 个字符，否则返回 409/400；`create=true` 只在完全未初始化时设置密码。
+  - 已有密码（`initialized=true`）时校验密码；旧版 vault 只有密文、没有 verifier 时也按
+    已有密码校验，成功后补写 verifier，不需要 `create=true` 或 8 位长度限制。
+  - 密码错误返回 401；密码不落盘、不写日志。
   - 解锁开始时记录当前缓存 generation；验证期间若缓存被其他登录/过期改变，返回 409
     且不写入密钥。
 - `POST /api/v1/logout`（需认证/会话）→ `{"ok":true}`，清除当前会话 cookie 并立即清零缓存密钥。
 
-每个会话自登录起绝对有效 300 秒，与缓存解锁密钥同时失效；Web 最多保留 64 个会话
+每个会话自登录起绝对有效 300 秒，与缓存解锁密钥同时失效，并绑定到签发时的解锁密钥
+generation；密钥被锁定、过期或重新登录后，旧会话不会重新生效。Web 最多保留 64 个会话
 （满了淘汰最旧会话）；进程重启后全部失效。登录失败在 60 秒窗口内累计 10 次后，
-`POST /api/v1/login` 返回 429，窗口过后自动恢复。
+`POST /api/v1/login` 返回 429，窗口过后自动恢复；并发登录按顺序验证，不会绕过计数。
 
 登录成功后 Web 会立即用解锁密钥同步一次服务器列表（若有待保存的自动获取结果）。
 
