@@ -548,6 +548,7 @@ impl Daemon {
         };
         match self.engine.start(vpn_request, self.event_tx.clone()) {
             Ok(session) => {
+                self.pending_server_list = None;
                 self.session = Some(Arc::from(session));
                 self.session_generation = self.session_generation.wrapping_add(1);
                 self.kill_switch_armed = false;
@@ -885,13 +886,13 @@ impl Daemon {
                     tracing::debug!("ignoring connected event while {}", state_label(other));
                 }
             },
-            VpnEvent::Reconnecting { error } => {
+            VpnEvent::Reconnecting { .. } => {
                 if matches!(
                     self.phase,
                     ConnectionState::Connecting | ConnectionState::Connected
                 ) {
                     self.phase = ConnectionState::Reconnecting;
-                    tracing::warn!("VPN tunnel lost; retrying: {error}");
+                    tracing::warn!("VPN tunnel lost; retrying");
                 } else {
                     tracing::debug!(
                         "ignoring reconnecting event while {}",
@@ -931,8 +932,8 @@ impl Daemon {
             let _ = reply.send(Response::error(message));
         }
         match &error {
-            Some(error) => {
-                tracing::warn!("VPN session stopped ({}): {error}", state_label(previous));
+            Some(_) => {
+                tracing::warn!("VPN session stopped ({})", state_label(previous));
             }
             None => tracing::info!("VPN session stopped ({})", state_label(previous)),
         }

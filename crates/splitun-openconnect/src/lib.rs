@@ -728,16 +728,14 @@ unsafe fn read_tunnel_config(
     }) {
         (None, None) => None,
         (Some(address), Some(netmask)) => {
-            let address = address.parse::<Ipv4Addr>().map_err(|_| {
-                Error::TunnelConfig(format!("invalid IPv4 address from server: {address}"))
-            })?;
-            let netmask = netmask.parse::<Ipv4Addr>().map_err(|_| {
-                Error::TunnelConfig(format!("invalid IPv4 netmask from server: {netmask}"))
-            })?;
+            let address = address
+                .parse::<Ipv4Addr>()
+                .map_err(|_| Error::TunnelConfig("invalid IPv4 address from server".into()))?;
+            let netmask = netmask
+                .parse::<Ipv4Addr>()
+                .map_err(|_| Error::TunnelConfig("invalid IPv4 netmask from server".into()))?;
             let prefix_len = prefix_len_from_netmask(netmask).ok_or_else(|| {
-                Error::TunnelConfig(format!(
-                    "non-contiguous IPv4 netmask from server: {netmask}"
-                ))
+                Error::TunnelConfig("non-contiguous IPv4 netmask from server".into())
             })?;
             Some(Ipv4Config {
                 address,
@@ -774,9 +772,9 @@ unsafe fn read_tunnel_config(
         if value.is_empty() {
             continue;
         }
-        let address = value.parse::<IpAddr>().map_err(|_| {
-            Error::TunnelConfig(format!("invalid DNS server address from server: {value}"))
-        })?;
+        let address = value
+            .parse::<IpAddr>()
+            .map_err(|_| Error::TunnelConfig("invalid DNS server address from server".into()))?;
         if !dns_servers.contains(&address) {
             dns_servers.push(address);
         }

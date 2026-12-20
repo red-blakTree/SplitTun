@@ -320,7 +320,7 @@ fn worker_main(
                 if !ever_connected.load(Ordering::SeqCst) {
                     return Err(error.to_string());
                 }
-                tracing::warn!("VPN session ended: {error}; retrying");
+                tracing::warn!("VPN session ended; retrying");
                 let _ = events.send(VpnEvent::Reconnecting {
                     error: error.to_string(),
                 });
