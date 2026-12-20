@@ -64,7 +64,9 @@
   const recentLogs = $derived([...logEntries].reverse());
   const enabledRules = $derived(ruleList.filter((rule) => rule.enabled).length);
   const domainRules = $derived(ruleList.filter((rule) => rule.match.type === 'domain').length);
-  const appRules = $derived(ruleList.filter((rule) => rule.match.type === 'app').length);
+  const appRules = $derived(
+    ruleList.filter((rule) => rule.match.type === 'app' || rule.match.type === 'flatpak').length,
+  );
 
   async function load() {
     if (loading || refreshing) {
@@ -455,7 +457,7 @@
             <span class="step-index" aria-hidden="true">3</span>
             <div class="step-copy">
               <strong>添加分流规则</strong>
-              <span class="muted small">按域名或应用指定走 VPN 或直连；未命中时默认直连。</span>
+              <span class="muted small">按域名、应用或 Flatpak 指定走 VPN 或直连；未命中时默认直连。</span>
             </div>
             <a class="btn btn-sm" href="#/rules">前往分流规则</a>
           </li>

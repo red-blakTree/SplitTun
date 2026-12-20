@@ -14,6 +14,16 @@
     enabled: boolean;
   }
 
+  function matchTypeLabel(type: RuleMatchType): string {
+    if (type === 'domain') {
+      return '域名';
+    }
+    if (type === 'flatpak') {
+      return 'Flatpak';
+    }
+    return '应用';
+  }
+
   const rules = $derived(rulesStore.rules);
   const loaded = $derived(rulesStore.loaded);
   const loading = $derived(rulesStore.loading);
@@ -48,7 +58,7 @@
       return rules;
     }
     return rules.filter((rule) => {
-      const typeLabel = rule.match.type === 'domain' ? '域名' : '应用';
+      const typeLabel = matchTypeLabel(rule.match.type);
       const actionLabel = rule.action === 'vpn' ? 'vpn 走vpn' : 'direct 直连';
       return `${rule.match.pattern} ${rule.match.type} ${typeLabel} ${rule.action} ${actionLabel} ${rule.priority}`
         .toLowerCase()
@@ -385,7 +395,7 @@
           <span class="empty-icon"><Icon name="list" size={20} /></span>
           <span class="empty-title">还没有分流规则</span>
           <span class="empty-text">
-            默认所有流量直连。点击右上角“新增规则”添加域名或应用规则。
+            默认所有流量直连。点击右上角“新增规则”添加域名、应用或 Flatpak 规则。
           </span>
         </div>
       {:else}
@@ -454,7 +464,7 @@
                     </td>
                     <td class="col-narrow">
                       <span class="badge {rule.match.type === 'domain' ? 'badge-info' : 'badge-warning'}">
-                        {rule.match.type === 'domain' ? '域名' : '应用'}
+                        {matchTypeLabel(rule.match.type)}
                         <span class="mono">{rule.match.type}</span>
                       </span>
                     </td>
@@ -551,6 +561,7 @@
           <select class="select" bind:value={form.matchType} disabled={saving}>
             <option value="domain">域名（domain）</option>
             <option value="app">应用（app）</option>
+            <option value="flatpak">Flatpak 应用（flatpak）</option>
           </select>
         </label>
         <label class="field">
@@ -568,16 +579,25 @@
             bind:value={form.pattern}
             placeholder={form.matchType === 'domain'
               ? '正则表达式，例如 ^.+\\.example\\.com$'
-              : '/usr/bin/curl 或 curl'}
+              : form.matchType === 'flatpak'
+                ? 'org.mozilla.firefox'
+                : '/usr/bin/curl 或 curl'}
             autocomplete="off"
             spellcheck="false"
             disabled={saving}
             data-autofocus
           />
           <span class="hint">
-            {form.matchType === 'domain'
-              ? 'domain：Rust 正则表达式，对规范化后的域名做整串匹配且忽略大小写；例如 ^.+\\.example\\.com$ 匹配 example.com 的子域名（不含 example.com 本身）。'
-              : 'app：不带斜杠匹配可执行文件名；以 / 开头按绝对路径匹配，且仅对经 splitun-launch 启动的进程生效。'}
+            {#if form.matchType === 'domain'}
+              domain：Rust 正则表达式，对规范化后的域名做整串匹配且忽略大小写；例如
+              ^.+\\.example\\.com$ 匹配 example.com 的子域名（不含 example.com 本身）。
+            {:else if form.matchType === 'flatpak'}
+              flatpak：Flatpak 应用 ID（反向域名格式，例如 org.mozilla.firefox）；需通过
+              splitun-launch flatpak run &lt;app-id&gt; 启动才会命中。
+            {:else}
+              app：不带斜杠匹配可执行文件名；以 / 开头按绝对路径匹配，且仅对经 splitun-launch
+              启动的进程生效。
+            {/if}
           </span>
         </label>
         <label class="field">

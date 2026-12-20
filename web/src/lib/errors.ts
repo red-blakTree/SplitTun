@@ -56,8 +56,8 @@ const MAPPINGS: ErrorMapping[] = [
     message: '分流规则的 priority 重复了：每条规则的 priority 必须唯一。请修改后重试。',
   },
   {
-    pattern: /invalid (domain|app) pattern/i,
-    message: '分流规则中的域名/应用匹配模式无效。请检查 pattern 的格式后重试。',
+    pattern: /invalid (domain|app) pattern|invalid flatpak app id/i,
+    message: '分流规则中的域名、应用或 Flatpak 匹配模式无效。请检查 pattern 的格式后重试。',
   },
   {
     pattern: /rule with priority .* not found/i,

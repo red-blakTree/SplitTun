@@ -96,7 +96,7 @@ export interface ProfileList {
 }
 
 export type RuleAction = 'vpn' | 'direct';
-export type RuleMatchType = 'domain' | 'app';
+export type RuleMatchType = 'domain' | 'app' | 'flatpak';
 
 export interface RuleMatch {
   type: RuleMatchType;
@@ -132,6 +132,7 @@ export interface DaemonState {
 export interface AppInfo {
   name: string;
   exe_path: string;
+  flatpak_id?: string | null;
 }
 
 export interface AppList {

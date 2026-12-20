@@ -1,7 +1,7 @@
 // 共享的分流规则 store：Rules 与 Apps 页面共用同一份规则全表。
 // 所有修改都遵循“先 GET 读取最新全表 → 计算新全表 → 单次 PUT 全表替换”，
 // 尽量缩小基于过期快照写入的窗口；后端目前没有条件更新，跨标签页仍可能覆盖。
-import { getRules, replaceRules, type Rule } from './api';
+import { getRules, replaceRules, type AppInfo, type Rule } from './api';
 import { friendlyErrorMessage } from './errors';
 
 export const MAX_PRIORITY = 4_294_967_295;
@@ -20,16 +20,28 @@ export function nextPriority(list: Rule[]): number | null {
   return max > MAX_PRIORITY - 10 ? null : max + 10;
 }
 
-/** 与 daemon 的 app 规则语义一致：带 / 匹配绝对路径，否则匹配 basename。 */
-export function appRuleMatches(rule: Rule, exePath: string): boolean {
-  if (rule.match.type !== 'app') {
+/**
+ * 与 daemon 的应用规则语义一致：
+ * - flatpak 规则匹配 Flatpak 应用 ID；
+ * - app 规则带 / 匹配绝对路径，否则匹配可执行文件 basename；
+ * - Flatpak 应用运行时由 `flatpak run` 启动，`app` 规则另按 flatpak 宿主可执行文件匹配，
+ *   因此名单中的 Flatpak 条目只与 flatpak 规则对应。
+ */
+export function appRuleMatches(
+  rule: Rule,
+  app: Pick<AppInfo, 'exe_path' | 'flatpak_id'>,
+): boolean {
+  if (rule.match.type === 'flatpak') {
+    return app.flatpak_id != null && rule.match.pattern === app.flatpak_id;
+  }
+  if (rule.match.type !== 'app' || app.flatpak_id != null) {
     return false;
   }
   const pattern = rule.match.pattern;
   if (pattern.includes('/')) {
-    return pattern === exePath;
+    return pattern === app.exe_path;
   }
-  return pattern === exePath.slice(exePath.lastIndexOf('/') + 1);
+  return pattern === app.exe_path.slice(app.exe_path.lastIndexOf('/') + 1);
 }
 
 /** change 返回新规则表；返回 { error } 表示放弃本次修改（不发送 PUT）。 */
