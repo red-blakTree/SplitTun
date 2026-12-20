@@ -66,6 +66,7 @@ pub trait VpnSession: Send + Sync {
         &self,
         pid: i32,
         exe_path: String,
+        flatpak_id: Option<String>,
     ) -> Pin<Box<dyn Future<Output = Result<Option<RuleAction>, String>> + Send + '_>>;
     fn dns_status(&self) -> Pin<Box<dyn Future<Output = DnsStatus> + Send + '_>>;
     fn kill_switch_armed(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
@@ -114,9 +115,14 @@ impl VpnSession for OpenConnectSession {
         &self,
         pid: i32,
         exe_path: String,
+        flatpak_id: Option<String>,
     ) -> Pin<Box<dyn Future<Output = Result<Option<RuleAction>, String>> + Send + '_>> {
         let session = Arc::clone(&self.session);
-        Box::pin(async move { session.join_app(pid, &exe_path).await })
+        Box::pin(async move {
+            session
+                .join_app(pid, &exe_path, flatpak_id.as_deref())
+                .await
+        })
     }
 
     fn dns_status(&self) -> Pin<Box<dyn Future<Output = DnsStatus> + Send + '_>> {

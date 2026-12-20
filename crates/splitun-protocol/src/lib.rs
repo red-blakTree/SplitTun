@@ -58,15 +58,51 @@ pub enum RuleAction {
     Direct,
 }
 
+/// Validate a Flatpak application ID such as `org.mozilla.firefox`.
+///
+/// Flatpak IDs are reverse-DNS identifiers; this rejects empty sections,
+/// path separators and unsupported characters.
+pub fn validate_flatpak_id(id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err("flatpak app id must not be empty".into());
+    }
+    if id.len() > 255 {
+        return Err("flatpak app id is too long".into());
+    }
+    if !id.contains('.') || id.starts_with('.') || id.ends_with('.') || id.contains("..") {
+        return Err("flatpak app id must be a reverse-DNS identifier".into());
+    }
+    if !id
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-'))
+    {
+        return Err("flatpak app id contains unsupported characters".into());
+    }
+    Ok(())
+}
+
+/// Validate the app identity sent by the launcher before it execs the target.
+pub fn validate_join_app(exe_path: &str, flatpak_id: Option<&str>) -> Result<(), String> {
+    if !exe_path.starts_with('/') || exe_path.contains('\0') {
+        return Err("exe_path must be an absolute path without NUL bytes".into());
+    }
+    if let Some(id) = flatpak_id {
+        validate_flatpak_id(id)?;
+    }
+    Ok(())
+}
+
 /// What a rule matches. `domain` patterns are Rust regular expressions matched
 /// against the whole normalized, lowercase domain name, case-insensitively.
 /// `app` patterns without a slash match the executable basename; patterns
-/// starting with a slash match the absolute executable path.
+/// starting with a slash match the absolute executable path. `flatpak`
+/// patterns are Flatpak application IDs such as `org.mozilla.firefox`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RuleMatch {
     Domain { pattern: String },
     App { pattern: String },
+    Flatpak { pattern: String },
 }
 /// A split-tunnel rule. Lower `priority` values are evaluated first; the
 /// first enabled matching rule decides the action and no match means direct.
@@ -108,6 +144,9 @@ pub struct ServerEntry {
 pub struct AppInfo {
     pub name: String,
     pub exe_path: String,
+    /// Flatpak application ID when the process runs inside a Flatpak sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flatpak_id: Option<String>,
 }
 
 /// One cached DNS resolution used by the split-tunnel IP sets.
@@ -215,10 +254,13 @@ pub enum Request {
         protocol_version: u32,
     },
     /// Launcher asks the daemon to place the caller process in the cgroup for
-    /// the app rule matching `exe_path` before exec.
+    /// the app rule matching `exe_path` or `flatpak_id` before exec.
     JoinApp {
         protocol_version: u32,
         exe_path: String,
+        /// Set when the launcher is about to run `flatpak run`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flatpak_id: Option<String>,
     },
     GetProfiles {
         protocol_version: u32,
@@ -712,6 +754,28 @@ mod tests {
     }
 
     #[test]
+    fn flatpak_ids_are_validated() {
+        for id in [
+            "org.mozilla.firefox",
+            "com.example.App",
+            "org.gnome.Calculator",
+        ] {
+            assert!(validate_flatpak_id(id).is_ok(), "{id}");
+        }
+        for id in [
+            "",
+            "firefox",
+            ".org.example",
+            "org.example.",
+            "org..example",
+            "org.example/App",
+            "org.example App",
+        ] {
+            assert!(validate_flatpak_id(id).is_err(), "{id}");
+        }
+    }
+
+    #[test]
     fn app_rule_round_trips() {
         let json = r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"app","pattern":"curl"},"action":"vpn","priority":10,"enabled":true}]}"#;
         let request = parse_request(json).unwrap();
@@ -730,10 +794,52 @@ mod tests {
     }
 
     #[test]
+    fn flatpak_rule_round_trips() {
+        let json = r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"flatpak","pattern":"org.mozilla.firefox"},"action":"vpn","priority":10,"enabled":true}]}"#;
+        let request = parse_request(json).unwrap();
+        match &request {
+            Request::SetRules { rules, .. } => {
+                assert_eq!(
+                    rules[0].match_rule,
+                    RuleMatch::Flatpak {
+                        pattern: "org.mozilla.firefox".into()
+                    }
+                );
+            }
+            _ => panic!("expected set_rules request"),
+        }
+        assert_eq!(serde_json::to_string(&request).unwrap(), json);
+    }
+
+    #[test]
+    fn app_info_round_trips_the_optional_flatpak_id() {
+        let app = AppInfo {
+            name: "firefox".into(),
+            exe_path: "/usr/bin/flatpak".into(),
+            flatpak_id: Some("org.mozilla.firefox".into()),
+        };
+        let json = serde_json::to_string(&app).unwrap();
+        assert!(json.contains(r#""flatpak_id":"org.mozilla.firefox""#));
+        let decoded: AppInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, app);
+    }
+
+    #[test]
     fn join_app_request_round_trips() {
         let json = r#"{"type":"join_app","protocol_version":1,"exe_path":"/usr/bin/curl"}"#;
         let request = parse_request(json).unwrap();
         assert!(matches!(request, Request::JoinApp { .. }));
+        assert_eq!(serde_json::to_string(&request).unwrap(), json);
+
+        let json = r#"{"type":"join_app","protocol_version":1,"exe_path":"/usr/bin/flatpak","flatpak_id":"org.mozilla.firefox"}"#;
+        let request = parse_request(json).unwrap();
+        assert!(matches!(
+            request,
+            Request::JoinApp {
+                flatpak_id: Some(ref id),
+                ..
+            } if id == "org.mozilla.firefox"
+        ));
         assert_eq!(serde_json::to_string(&request).unwrap(), json);
     }
 
@@ -821,6 +927,7 @@ mod tests {
             Response::apps(vec![AppInfo {
                 name: "curl".into(),
                 exe_path: "/usr/bin/curl".into(),
+                flatpak_id: None,
             }]),
             Response::logs(vec![entry.clone()]),
             Response::log(entry),

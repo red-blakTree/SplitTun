@@ -5,12 +5,12 @@
 //! is a Rust regular expression matched against the whole normalized lowercase
 //! domain name, case-insensitively. An app pattern without a slash matches
 //! the executable basename and a pattern starting with a slash matches the
-//! absolute executable path.
+//! absolute executable path. A `flatpak` rule matches a Flatpak application ID.
 
 use std::collections::BTreeSet;
 
 use regex::{Regex, RegexBuilder};
-use splitun_protocol::{Rule, RuleAction, RuleMatch};
+use splitun_protocol::{Rule, RuleAction, RuleMatch, validate_flatpak_id};
 
 pub const MAX_DOMAIN_REGEX_LEN: usize = 4096;
 
@@ -103,6 +103,8 @@ pub enum AppPattern {
     Name(String),
     /// Absolute executable path, matched against `/proc/<pid>/exe` itself.
     Path(String),
+    /// Flatpak application ID reported by the launcher or `/proc/<pid>/root/.flatpak-info`.
+    Flatpak(String),
 }
 
 impl AppPattern {
@@ -136,10 +138,16 @@ impl AppPattern {
         }
     }
 
-    pub fn matches(&self, exe_path: &str) -> bool {
+    fn flatpak(pattern: &str) -> Result<Self, String> {
+        validate_flatpak_id(pattern)?;
+        Ok(Self::Flatpak(pattern.to_owned()))
+    }
+
+    pub fn matches(&self, exe_path: &str, flatpak_id: Option<&str>) -> bool {
         match self {
             Self::Name(name) => exe_path.rsplit('/').next() == Some(name),
             Self::Path(path) => exe_path == path,
+            Self::Flatpak(app_id) => flatpak_id == Some(app_id.as_str()),
         }
     }
 }
@@ -191,6 +199,14 @@ impl Policy {
                         )
                     })?)
                 }
+                RuleMatch::Flatpak { pattern } => {
+                    CompiledMatch::App(AppPattern::flatpak(pattern).map_err(|error| {
+                        format!(
+                            "rule with priority {}: invalid flatpak app id {pattern:?}: {error}",
+                            rule.priority
+                        )
+                    })?)
+                }
             };
             if rule.enabled {
                 compiled.push(CompiledRule {
@@ -227,10 +243,10 @@ impl Policy {
         })
     }
 
-    /// First matching app rule and its action for an executable path.
-    pub fn match_app(&self, exe_path: &str) -> Option<(u32, RuleAction)> {
+    /// First matching executable or Flatpak app rule and its action.
+    pub fn match_app(&self, exe_path: &str, flatpak_id: Option<&str>) -> Option<(u32, RuleAction)> {
         self.rules.iter().find_map(|rule| match &rule.matcher {
-            CompiledMatch::App(pattern) if pattern.matches(exe_path) => {
+            CompiledMatch::App(pattern) if pattern.matches(exe_path, flatpak_id) => {
                 Some((rule.priority, rule.action))
             }
             _ => None,
@@ -335,6 +351,17 @@ mod tests {
     fn app_rule(pattern: &str, action: RuleAction, priority: u32, enabled: bool) -> Rule {
         Rule {
             match_rule: RuleMatch::App {
+                pattern: pattern.into(),
+            },
+            action,
+            priority,
+            enabled,
+        }
+    }
+
+    fn flatpak_rule(pattern: &str, action: RuleAction, priority: u32, enabled: bool) -> Rule {
+        Rule {
+            match_rule: RuleMatch::Flatpak {
                 pattern: pattern.into(),
             },
             action,
@@ -487,21 +514,21 @@ mod tests {
     fn app_name_matches_only_the_executable_basename() {
         let policy = Policy::new(&[app_rule("curl", RuleAction::Vpn, 10, true)]).unwrap();
         assert_eq!(
-            policy.match_app("/usr/bin/curl"),
+            policy.match_app("/usr/bin/curl", None),
             Some((10, RuleAction::Vpn))
         );
-        assert_eq!(policy.match_app("/usr/bin/curl-config"), None);
-        assert_eq!(policy.match_app("/opt/curl/tool"), None);
+        assert_eq!(policy.match_app("/usr/bin/curl-config", None), None);
+        assert_eq!(policy.match_app("/opt/curl/tool", None), None);
     }
 
     #[test]
     fn app_path_matches_only_the_absolute_path() {
         let policy = Policy::new(&[app_rule("/usr/bin/curl", RuleAction::Vpn, 10, true)]).unwrap();
         assert_eq!(
-            policy.match_app("/usr/bin/curl"),
+            policy.match_app("/usr/bin/curl", None),
             Some((10, RuleAction::Vpn))
         );
-        assert_eq!(policy.match_app("/usr/local/bin/curl"), None);
+        assert_eq!(policy.match_app("/usr/local/bin/curl", None), None);
     }
 
     #[test]
@@ -512,12 +539,57 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(
-            policy.match_app("/usr/bin/curl"),
+            policy.match_app("/usr/bin/curl", None),
             Some((10, RuleAction::Direct))
         );
         assert_eq!(
-            policy.match_app("/usr/local/bin/curl"),
+            policy.match_app("/usr/local/bin/curl", None),
             Some((20, RuleAction::Vpn))
+        );
+    }
+
+    #[test]
+    fn flatpak_rules_match_only_the_application_id() {
+        let policy = Policy::new(&[flatpak_rule(
+            "org.mozilla.firefox",
+            RuleAction::Vpn,
+            10,
+            true,
+        )])
+        .unwrap();
+        assert_eq!(
+            policy.match_app("/usr/bin/flatpak", Some("org.mozilla.firefox")),
+            Some((10, RuleAction::Vpn))
+        );
+        assert_eq!(
+            policy.match_app("/usr/bin/flatpak", Some("org.gnome.Calculator")),
+            None
+        );
+        assert_eq!(policy.match_app("/usr/bin/flatpak", None), None);
+        assert_eq!(policy.match_app("/usr/bin/firefox", None), None);
+        assert_eq!(policy.app_rule_priorities(), vec![10]);
+    }
+
+    #[test]
+    fn flatpak_and_executable_rules_share_priority_order() {
+        let policy = Policy::new(&[
+            flatpak_rule("org.mozilla.firefox", RuleAction::Vpn, 20, true),
+            app_rule("/usr/bin/flatpak", RuleAction::Direct, 10, true),
+        ])
+        .unwrap();
+        assert_eq!(
+            policy.match_app("/usr/bin/flatpak", Some("org.mozilla.firefox")),
+            Some((10, RuleAction::Direct))
+        );
+
+        let policy = Policy::new(&[
+            flatpak_rule("org.mozilla.firefox", RuleAction::Direct, 10, true),
+            app_rule("/usr/bin/flatpak", RuleAction::Vpn, 20, true),
+        ])
+        .unwrap();
+        assert_eq!(
+            policy.match_app("/usr/bin/flatpak", Some("org.mozilla.firefox")),
+            Some((10, RuleAction::Direct))
         );
     }
 
@@ -525,7 +597,7 @@ mod tests {
     fn app_and_domain_rules_are_matched_independently() {
         let policy = Policy::new(&[app_rule("curl", RuleAction::Vpn, 10, true)]).unwrap();
         assert_eq!(policy.evaluate("curl"), RuleAction::Direct);
-        assert_eq!(policy.match_app("/usr/bin/wget"), None);
+        assert_eq!(policy.match_app("/usr/bin/wget", None), None);
         assert!(!policy.has_vpn_domain_rules());
         assert!(policy.has_vpn_rules());
     }
@@ -533,7 +605,7 @@ mod tests {
     #[test]
     fn disabled_app_rules_are_ignored() {
         let policy = Policy::new(&[app_rule("curl", RuleAction::Vpn, 10, false)]).unwrap();
-        assert_eq!(policy.match_app("/usr/bin/curl"), None);
+        assert_eq!(policy.match_app("/usr/bin/curl", None), None);
         assert!(policy.app_rule_priorities().is_empty());
     }
 
@@ -560,6 +632,13 @@ mod tests {
         ] {
             assert!(
                 Policy::new(&[app_rule(pattern, RuleAction::Vpn, 1, true)]).is_err(),
+                "{pattern:?} should be rejected"
+            );
+        }
+
+        for pattern in ["", "firefox", "org..example", "org.example/App"] {
+            assert!(
+                Policy::new(&[flatpak_rule(pattern, RuleAction::Vpn, 1, true)]).is_err(),
                 "{pattern:?} should be rejected"
             );
         }

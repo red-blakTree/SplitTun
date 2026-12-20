@@ -6,10 +6,10 @@
 
 use splitun_protocol::{
     AppInfo, ConnectionInfo, ConnectionState, DaemonState, DnsStatus, Request, Response, Rule,
-    SecretString, ServerEntry, SystemInfo,
+    SecretString, ServerEntry, SystemInfo, validate_flatpak_id, validate_join_app,
 };
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -518,8 +518,13 @@ impl Daemon {
                     cleanup_errors: self.cleanup_errors.clone(),
                 }));
             }
-            Request::JoinApp { exe_path, .. } => {
-                self.handle_join_app(exe_path, peer, reply).await;
+            Request::JoinApp {
+                exe_path,
+                flatpak_id,
+                ..
+            } => {
+                self.handle_join_app(exe_path, flatpak_id, peer, reply)
+                    .await;
             }
         }
     }
@@ -627,13 +632,12 @@ impl Daemon {
     async fn handle_join_app(
         &mut self,
         exe_path: String,
+        flatpak_id: Option<String>,
         peer: ConnectionPeer,
         reply: oneshot::Sender<Response>,
     ) {
-        if !exe_path.starts_with('/') || exe_path.contains('\0') {
-            let _ = reply.send(Response::error(
-                "exe_path must be an absolute path without NUL bytes",
-            ));
+        if let Err(error) = validate_join_app(&exe_path, flatpak_id.as_deref()) {
+            let _ = reply.send(Response::error(error));
             return;
         }
         match self.phase {
@@ -662,7 +666,11 @@ impl Daemon {
             return;
         }
         let result = match self.session.as_ref() {
-            Some(session) => session.join_app(peer.credentials.pid, exe_path).await,
+            Some(session) => {
+                session
+                    .join_app(peer.credentials.pid, exe_path, flatpak_id)
+                    .await
+            }
             None => Err("VPN session is not active".to_string()),
         };
         match result {
@@ -1148,22 +1156,75 @@ fn scan_apps(proc_root: &Path) -> Vec<AppInfo> {
         if !name.bytes().all(|byte| byte.is_ascii_digit()) {
             continue;
         }
-        let Ok(exe_path) = fs::read_link(proc_root.join(name).join("exe")) else {
-            continue;
-        };
-        let Some(exe_path) = exe_path.to_str() else {
-            continue;
-        };
-        if !exe_path.starts_with('/') || exe_path.ends_with(" (deleted)") {
+        let pid_dir = proc_root.join(name);
+        let exe_path = fs::read_link(pid_dir.join("exe"))
+            .ok()
+            .and_then(|path| path.to_str().map(str::to_owned))
+            .filter(|path| path.starts_with('/') && !path.ends_with(" (deleted)"));
+        if let Some(app_id) = flatpak_app_id(&pid_dir) {
+            let key = format!("flatpak:{app_id}");
+            apps.entry(key).or_insert_with(|| AppInfo {
+                name: app_id.rsplit('.').next().unwrap_or(&app_id).to_owned(),
+                exe_path: exe_path.unwrap_or_else(|| format!("flatpak:{app_id}")),
+                flatpak_id: Some(app_id),
+            });
             continue;
         }
-        let executable = exe_path.rsplit('/').next().unwrap_or(exe_path);
-        apps.entry(exe_path.to_owned()).or_insert_with(|| AppInfo {
-            name: executable.to_owned(),
-            exe_path: exe_path.to_owned(),
+        // Outer bwrap/xdg-dbus-proxy helpers belong to a Flatpak instance's
+        // scope but have no readable .flatpak-info; the app entry already
+        // represents them.
+        if belongs_to_flatpak_scope(&pid_dir) {
+            continue;
+        }
+        let Some(exe_path) = exe_path else {
+            continue;
+        };
+        let executable = exe_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(exe_path.as_str())
+            .to_owned();
+        apps.entry(exe_path.clone()).or_insert_with(|| AppInfo {
+            name: executable,
+            exe_path,
+            flatpak_id: None,
         });
     }
     apps.into_values().collect()
+}
+
+fn belongs_to_flatpak_scope(pid_dir: &Path) -> bool {
+    fs::read_to_string(pid_dir.join("cgroup"))
+        .ok()
+        .is_some_and(|cgroup| cgroup.contains("app-flatpak-"))
+}
+
+fn flatpak_app_id(pid_dir: &Path) -> Option<String> {
+    let file = fs::File::open(pid_dir.join("root/.flatpak-info")).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > 64 * 1024 {
+        return None;
+    }
+    let mut info = String::new();
+    file.take(64 * 1024 + 1).read_to_string(&mut info).ok()?;
+    if info.len() > 64 * 1024 {
+        return None;
+    }
+    let mut in_application = false;
+    for line in info.lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_application = line == "[Application]";
+            continue;
+        }
+        if in_application && let Some(app_id) = line.strip_prefix("name=") {
+            let app_id = app_id.trim();
+            if validate_flatpak_id(app_id).is_ok() {
+                return Some(app_id.to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn state_label(state: ConnectionState) -> &'static str {
@@ -1518,6 +1579,7 @@ mod tests {
             &self,
             _pid: i32,
             _exe_path: String,
+            _flatpak_id: Option<String>,
         ) -> Pin<Box<dyn Future<Output = Result<Option<RuleAction>, String>> + Send + '_>> {
             Box::pin(async move { Ok(Some(RuleAction::Vpn)) })
         }
@@ -2039,6 +2101,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn join_app_rejects_invalid_flatpak_id() {
+        let socket = TempSocket::new("join-invalid-flatpak");
+        let daemon = spawn_daemon(&socket, true, FakeStart::Connected).await;
+        let mut client = connect(&socket.path).await;
+        send_line(
+            &mut client,
+            r#"{"type":"join_app","protocol_version":1,"exe_path":"/usr/bin/flatpak","flatpak_id":"org.example/App"}"#,
+        )
+        .await;
+        assert!(matches!(
+            read_response(&mut client).await,
+            Response::Error { .. }
+        ));
+        drop(client);
+        expect_exit(daemon).await;
+    }
+
+    #[tokio::test]
     async fn join_app_with_active_session_uses_session_result() {
         let socket = TempSocket::new("join-session");
         let daemon = spawn_daemon(&socket, true, FakeStart::Connected).await;
@@ -2052,6 +2132,15 @@ mod tests {
         send_line(
             &mut client,
             r#"{"type":"join_app","protocol_version":1,"exe_path":"/usr/bin/curl"}"#,
+        )
+        .await;
+        assert_eq!(
+            read_response(&mut client).await,
+            Response::app_route(Some(RuleAction::Vpn))
+        );
+        send_line(
+            &mut client,
+            r#"{"type":"join_app","protocol_version":1,"exe_path":"/usr/bin/flatpak","flatpak_id":"org.mozilla.firefox"}"#,
         )
         .await;
         assert_eq!(
@@ -2108,6 +2197,7 @@ mod tests {
                 Ok(Request::JoinApp {
                     protocol_version: 1,
                     exe_path: "/usr/bin/curl".into(),
+                    flatpak_id: None,
                 }),
                 self_peer(),
                 join_reply,
@@ -2662,6 +2752,7 @@ mod tests {
             &self,
             _pid: i32,
             _exe_path: String,
+            _flatpak_id: Option<String>,
         ) -> Pin<Box<dyn Future<Output = Result<Option<RuleAction>, String>> + Send + '_>> {
             Box::pin(async move { Ok(None) })
         }
@@ -2852,5 +2943,64 @@ mod tests {
         drop(second_client);
         expect_exit(daemon).await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_apps_recognizes_flatpak_processes() {
+        let dir = std::env::temp_dir().join(format!(
+            "splitun-scan-apps-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("123/root")).unwrap();
+        fs::create_dir_all(dir.join("456/root")).unwrap();
+        fs::create_dir_all(dir.join("789/root")).unwrap();
+        fs::create_dir_all(dir.join("321/root")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/flatpak", dir.join("123/exe")).unwrap();
+        // A malformed or unrelated section must not be mistaken for the app ID.
+        fs::write(
+            dir.join("123/root/.flatpak-info"),
+            "[Instance]\nname=ignored\n[Application]\nname=org.mozilla.firefox\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/usr/bin/curl", dir.join("456/exe")).unwrap();
+        // An outer Flatpak helper (bwrap) has no .flatpak-info and must not
+        // be listed as a separate application.
+        std::os::unix::fs::symlink("/usr/bin/bwrap", dir.join("789/exe")).unwrap();
+        fs::write(
+            dir.join("789/cgroup"),
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.mozilla.firefox-123.scope\n",
+        )
+        .unwrap();
+        // A Flatpak app whose exe link is unreadable still appears by app ID.
+        fs::write(
+            dir.join("321/root/.flatpak-info"),
+            "[Application]\nname=org.gnome.Loupe\n",
+        )
+        .unwrap();
+
+        let apps = scan_apps(&dir);
+        assert_eq!(apps.len(), 3);
+        assert!(apps.contains(&AppInfo {
+            name: "firefox".into(),
+            exe_path: "/usr/bin/flatpak".into(),
+            flatpak_id: Some("org.mozilla.firefox".into()),
+        }));
+        assert!(apps.contains(&AppInfo {
+            name: "Loupe".into(),
+            exe_path: "flatpak:org.gnome.Loupe".into(),
+            flatpak_id: Some("org.gnome.Loupe".into()),
+        }));
+        assert!(apps.contains(&AppInfo {
+            name: "curl".into(),
+            exe_path: "/usr/bin/curl".into(),
+            flatpak_id: None,
+        }));
+        assert!(apps.iter().all(|app| app.exe_path != "/usr/bin/bwrap"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

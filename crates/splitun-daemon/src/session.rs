@@ -599,22 +599,25 @@ impl NetworkSession {
     }
 
     /// Put a launcher process into the cgroup of the app rule matching its
-    /// target executable. Returns `None` when no app rule matches, leaving
-    /// the process to the default (direct) path.
-    pub async fn join_app(&self, pid: i32, exe_path: &str) -> Result<Option<RuleAction>, String> {
+    /// target executable or Flatpak application ID. Returns `None` when no
+    /// app rule matches, leaving the process to the default (direct) path.
+    /// The caller validates `exe_path` and `flatpak_id` before calling.
+    pub async fn join_app(
+        &self,
+        pid: i32,
+        exe_path: &str,
+        flatpak_id: Option<&str>,
+    ) -> Result<Option<RuleAction>, String> {
         let pid = u32::try_from(pid).map_err(|_| "invalid peer pid".to_string())?;
         if pid == 0 {
             return Err("invalid peer pid".into());
-        }
-        if !exe_path.starts_with('/') || exe_path.contains('\0') {
-            return Err("executable path must be an absolute path".into());
         }
         let _write = self.write_lock.lock().await;
         let state = self.inner.lock().await;
         if state.tunnel.is_none() {
             return Err("VPN tunnel is not active".into());
         }
-        let Some((priority, action)) = state.policy.match_app(exe_path) else {
+        let Some((priority, action)) = state.policy.match_app(exe_path, flatpak_id) else {
             return Ok(None);
         };
         let Some(name) = state.cgroup_dirs.get(&priority) else {
@@ -1578,7 +1581,11 @@ fn app_rule_hash(matcher: &CompiledMatch) -> String {
             1u8.hash(&mut hasher);
             path.hash(&mut hasher);
         }
-        CompiledMatch::Domain(_) => 2u8.hash(&mut hasher),
+        CompiledMatch::App(AppPattern::Flatpak(app_id)) => {
+            2u8.hash(&mut hasher);
+            app_id.hash(&mut hasher);
+        }
+        CompiledMatch::Domain(_) => 3u8.hash(&mut hasher),
     }
     format!("{:016x}", hasher.finish())
 }
@@ -2265,7 +2272,7 @@ mod tests {
         let net = Net::new(tokio::runtime::Handle::current()).unwrap();
         let session = NetworkSession::new(net, Policy::default(), None);
         let error = session
-            .join_app(std::process::id() as i32, "/usr/bin/curl")
+            .join_app(std::process::id() as i32, "/usr/bin/curl", None)
             .await
             .unwrap_err();
         assert!(error.contains("not active"), "{error}");

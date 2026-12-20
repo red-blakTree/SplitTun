@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use socket2::{Domain, SockAddr, Socket, Type};
 
-use splitun_protocol::{PROTOCOL_VERSION, Request, Response};
+use splitun_protocol::{PROTOCOL_VERSION, Request, Response, RuleAction, validate_flatpak_id};
 
 const DEFAULT_SOCKET_PATH: &str = "/run/splitun/control.sock";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -31,7 +31,9 @@ VPN session and the command runs directly; any other connection error (such as
 permission denied) fails without executing COMMAND. An explicitly given
 --socket must be available; otherwise the launcher fails without executing
 COMMAND. COMMAND is classified like execvp: shebang scripts by their first
-interpreter, ELF binaries as themselves, and other executables through /bin/sh.";
+interpreter, ELF binaries as themselves, and other executables through /bin/sh.
+COMMAND can be `flatpak run <app-id>`; the daemon then matches `flatpak` rules
+by the Flatpak application ID as well as executable rules by `/usr/bin/flatpak`.";
 
 struct LaunchArgs {
     socket: PathBuf,
@@ -67,23 +69,49 @@ fn run() -> Result<(), String> {
     let cwd = env::current_dir()
         .map_err(|error| format!("cannot determine current directory: {error}"))?;
     let target = classify_executable(&executable, &cwd)?;
-    join_app(&args.socket, &target.proc_exe, !args.socket_explicit)?;
+    let flatpak_id = if is_flatpak_command(&args.command, &executable) {
+        flatpak_app_id(&args.args)
+    } else {
+        None
+    };
+    let route = join_app(
+        &args.socket,
+        &target.proc_exe,
+        flatpak_id.as_deref(),
+        !args.socket_explicit,
+    )?;
 
-    let mut command = match target.kind {
-        ExecKind::Direct => {
-            let mut command = Command::new(&executable);
-            command.arg0(&args.command);
-            command.args(&args.args);
-            command
-        }
-        ExecKind::ShellFallback => {
-            // Match execvp: execve returns ENOEXEC for a file that is neither
-            // a shebang script nor a native binary, so run it through
-            // /bin/sh with the file path as the script argument.
-            let mut command = Command::new("/bin/sh");
-            command.arg(&executable);
-            command.args(&args.args);
-            command
+    let mut command = if flatpak_id.is_some()
+        && route.is_some()
+        && let Some(mask_dir) = flatpak_scope_mask_dir()
+    {
+        // `flatpak run` asks the systemd user manager to move itself into a
+        // transient app-flatpak-*.scope cgroup. That would override the
+        // SplitTun cgroup chosen above and make the rule ineffective. Hide the
+        // user manager socket inside a private mount namespace so Flatpak
+        // skips the transient scope (it treats that as non-fatal) and the app
+        // inherits the SplitTun cgroup.
+        let bwrap = find_in_path(OsStr::new("bwrap")).ok_or_else(|| {
+            "Flatpak app rules require bubblewrap (bwrap) to keep the app in the SplitTun cgroup; install bubblewrap".to_string()
+        })?;
+        masked_flatpak_command(&bwrap, &mask_dir, &executable, target.kind, &args.args)
+    } else {
+        match target.kind {
+            ExecKind::Direct => {
+                let mut command = Command::new(&executable);
+                command.arg0(&args.command);
+                command.args(&args.args);
+                command
+            }
+            ExecKind::ShellFallback => {
+                // Match execvp: execve returns ENOEXEC for a file that is neither
+                // a shebang script nor a native binary, so run it through
+                // /bin/sh with the file path as the script argument.
+                let mut command = Command::new("/bin/sh");
+                command.arg(&executable);
+                command.args(&args.args);
+                command
+            }
         }
     };
     let error = command.exec();
@@ -146,6 +174,14 @@ fn resolve_executable(command: &OsStr) -> Result<PathBuf, String> {
             .map_err(|error| format!("cannot resolve executable {}: {error}", path.display()));
     }
 
+    let candidate = find_in_path(command)
+        .ok_or_else(|| format!("command not found in PATH: {}", command.to_string_lossy()))?;
+    fs::canonicalize(&candidate)
+        .map_err(|error| format!("cannot resolve executable {}: {error}", candidate.display()))
+}
+
+/// Find an executable on PATH without canonicalizing it.
+fn find_in_path(command: &OsStr) -> Option<PathBuf> {
     let search_path = env::var_os("PATH").unwrap_or_else(|| {
         OsString::from("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
     });
@@ -157,15 +193,50 @@ fn resolve_executable(command: &OsStr) -> Result<PathBuf, String> {
         };
         let candidate = directory.join(command);
         if is_executable_file(&candidate) {
-            return fs::canonicalize(&candidate).map_err(|error| {
-                format!("cannot resolve executable {}: {error}", candidate.display())
-            });
+            return Some(candidate);
         }
     }
-    Err(format!(
-        "command not found in PATH: {}",
-        command.to_string_lossy()
-    ))
+    None
+}
+
+fn is_flatpak_command(command: &OsStr, executable: &Path) -> bool {
+    Path::new(command).file_name() == Some(OsStr::new("flatpak"))
+        || executable.file_name() == Some(OsStr::new("flatpak"))
+}
+
+/// Directory of the systemd user manager socket that `flatpak run` checks
+/// before creating its `app-flatpak-*.scope`. Returns `None` when the socket
+/// is absent: Flatpak then skips the scope on its own without our namespace.
+fn flatpak_scope_mask_dir() -> Option<PathBuf> {
+    // SAFETY: getuid only reads the calling process's real UID.
+    let uid = unsafe { libc::getuid() };
+    let directory = PathBuf::from(format!("/run/user/{uid}/systemd"));
+    directory.join("private").exists().then_some(directory)
+}
+
+/// Build the `bwrap` command that masks the systemd user manager and then
+/// executes Flatpak, preserving the original command arguments.
+fn masked_flatpak_command(
+    bwrap: &Path,
+    mask_dir: &Path,
+    executable: &Path,
+    kind: ExecKind,
+    args: &[OsString],
+) -> Command {
+    let mut command = Command::new(bwrap);
+    command.arg("--dev-bind").arg("/").arg("/");
+    command.arg("--tmpfs").arg(mask_dir);
+    command.arg("--");
+    match kind {
+        ExecKind::Direct => {
+            command.arg(executable);
+        }
+        ExecKind::ShellFallback => {
+            command.arg("/bin/sh").arg(executable);
+        }
+    }
+    command.args(args);
+    command
 }
 
 const SHEBANG_LIMIT: usize = 256;
@@ -372,8 +443,9 @@ fn wait_writable(fd: RawFd, timeout: Duration) -> std::io::Result<()> {
 fn join_app(
     socket: &Path,
     executable: &Path,
+    flatpak_id: Option<&str>,
     allow_direct_without_daemon: bool,
-) -> Result<(), String> {
+) -> Result<Option<RuleAction>, String> {
     let exe_path = executable
         .to_str()
         .ok_or_else(|| "executable path is not valid UTF-8".to_string())?;
@@ -388,7 +460,7 @@ fn join_app(
                 // daemon and therefore no VPN session. Other errors (such as
                 // PermissionDenied) fail closed below: a daemon may own the
                 // session and its app rules even when we cannot reach it.
-                return Ok(());
+                return Ok(None);
             }
             return Err(format!(
                 "control socket {} is not available ({error}); refusing to run the target directly",
@@ -412,6 +484,7 @@ fn join_app(
     let request = Request::JoinApp {
         protocol_version: PROTOCOL_VERSION,
         exe_path: exe_path.to_owned(),
+        flatpak_id: flatpak_id.map(str::to_owned),
     };
     let mut bytes = serde_json::to_vec(&request)
         .map_err(|error| format!("failed to encode launcher request: {error}"))?;
@@ -446,12 +519,104 @@ fn join_app(
         ));
     }
     match response {
-        Response::AppRoute { .. } => Ok(()),
+        Response::AppRoute { action, .. } => Ok(action),
         Response::Error { message, .. } => {
             Err(format!("daemon rejected launcher request: {message}"))
         }
         other => Err(format!("unexpected daemon response: {other:?}")),
     }
+}
+
+/// Return the Flatpak application ID from `flatpak [global options] run ...`.
+/// Returns `None` for other flatpak commands and for malformed arguments so
+/// the launcher can still fall back to executable-based app rules.
+fn flatpak_app_id(args: &[OsString]) -> Option<String> {
+    let tokens: Vec<&str> = args
+        .iter()
+        .map(|argument| argument.to_str())
+        .collect::<Option<_>>()?;
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index];
+        if token == "run" {
+            index += 1;
+            break;
+        }
+        if token.starts_with('-') {
+            index += 1;
+            if !token.contains('=') && flatpak_option_takes_value(token) {
+                index += 1;
+            }
+            continue;
+        }
+        return None;
+    }
+    while index < tokens.len() {
+        let token = tokens[index];
+        if token.starts_with('-') {
+            index += 1;
+            if !token.contains('=') && flatpak_option_takes_value(token) {
+                index += 1;
+            }
+            continue;
+        }
+        return validate_flatpak_id(token).ok().map(|()| token.to_owned());
+    }
+    None
+}
+
+fn flatpak_option_takes_value(option: &str) -> bool {
+    matches!(
+        option,
+        "--installation"
+            | "--arch"
+            | "--command"
+            | "--cwd"
+            | "--branch"
+            | "--runtime"
+            | "--runtime-version"
+            | "--commit"
+            | "--runtime-commit"
+            | "--parent-pid"
+            | "--app-path"
+            | "--app-fd"
+            | "--usr-path"
+            | "--usr-fd"
+            | "--env-fd"
+            | "--bind-fd"
+            | "--ro-bind-fd"
+            | "--instance-id-fd"
+            | "--share"
+            | "--unshare"
+            | "--share-if"
+            | "--socket"
+            | "--nosocket"
+            | "--socket-if"
+            | "--device"
+            | "--nodevice"
+            | "--device-if"
+            | "--allow"
+            | "--disallow"
+            | "--allow-if"
+            | "--filesystem"
+            | "--nofilesystem"
+            | "--env"
+            | "--unset-env"
+            | "--own-name"
+            | "--talk-name"
+            | "--no-talk-name"
+            | "--system-own-name"
+            | "--system-talk-name"
+            | "--system-no-talk-name"
+            | "--a11y-own-name"
+            | "--add-policy"
+            | "--remove-policy"
+            | "--usb"
+            | "--nousb"
+            | "--usb-list"
+            | "--usb-list-file"
+            | "--persist"
+    )
 }
 
 #[cfg(test)]
@@ -506,7 +671,10 @@ mod tests {
     #[test]
     fn join_app_sends_absolute_exe_path_and_accepts_route() {
         let (path, server) = serve_once(Response::app_route(None));
-        join_app(&path, Path::new("/usr/bin/curl"), true).unwrap();
+        assert_eq!(
+            join_app(&path, Path::new("/usr/bin/curl"), None, true).unwrap(),
+            None
+        );
         let line = server.join().unwrap();
         let request: Request = serde_json::from_str(line.trim_end()).unwrap();
         match request {
@@ -519,9 +687,134 @@ mod tests {
     }
 
     #[test]
+    fn join_app_sends_flatpak_identity() {
+        let (path, server) = serve_once(Response::app_route(Some(RuleAction::Vpn)));
+        assert_eq!(
+            join_app(
+                &path,
+                Path::new("/usr/bin/flatpak"),
+                Some("org.mozilla.firefox"),
+                true,
+            )
+            .unwrap(),
+            Some(RuleAction::Vpn)
+        );
+        let line = server.join().unwrap();
+        let request: Request = serde_json::from_str(line.trim_end()).unwrap();
+        match request {
+            Request::JoinApp {
+                exe_path,
+                flatpak_id,
+                ..
+            } => {
+                assert_eq!(exe_path, "/usr/bin/flatpak");
+                assert_eq!(flatpak_id.as_deref(), Some("org.mozilla.firefox"));
+            }
+            other => panic!("expected join_app request, got {other:?}"),
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn flatpak_app_id_is_extracted_from_run_commands() {
+        let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<OsString>>();
+        assert_eq!(
+            flatpak_app_id(&args(&["run", "org.mozilla.firefox"])),
+            Some("org.mozilla.firefox".to_owned())
+        );
+        assert_eq!(
+            flatpak_app_id(&args(&[
+                "--user",
+                "run",
+                "--branch=stable",
+                "org.mozilla.firefox"
+            ])),
+            Some("org.mozilla.firefox".to_owned())
+        );
+        assert_eq!(
+            flatpak_app_id(&args(&[
+                "run",
+                "--command",
+                "firefox",
+                "org.mozilla.firefox"
+            ])),
+            Some("org.mozilla.firefox".to_owned())
+        );
+        assert_eq!(flatpak_app_id(&args(&["list"])), None);
+        assert_eq!(flatpak_app_id(&args(&["run", "firefox"])), None);
+        assert_eq!(flatpak_app_id(&args(&["run"])), None);
+    }
+
+    #[test]
+    fn masked_flatpak_command_hides_systemd_and_keeps_arguments() {
+        let args = vec![OsString::from("run"), OsString::from("org.mozilla.firefox")];
+        for (kind, expected) in [
+            (
+                ExecKind::Direct,
+                vec![
+                    "--dev-bind",
+                    "/",
+                    "/",
+                    "--tmpfs",
+                    "/run/user/1000/systemd",
+                    "--",
+                    "/usr/bin/flatpak",
+                    "run",
+                    "org.mozilla.firefox",
+                ],
+            ),
+            (
+                ExecKind::ShellFallback,
+                vec![
+                    "--dev-bind",
+                    "/",
+                    "/",
+                    "--tmpfs",
+                    "/run/user/1000/systemd",
+                    "--",
+                    "/bin/sh",
+                    "/usr/bin/flatpak",
+                    "run",
+                    "org.mozilla.firefox",
+                ],
+            ),
+        ] {
+            let command = masked_flatpak_command(
+                Path::new("/usr/bin/bwrap"),
+                Path::new("/run/user/1000/systemd"),
+                Path::new("/usr/bin/flatpak"),
+                kind,
+                &args,
+            );
+            assert_eq!(command.get_program(), OsStr::new("/usr/bin/bwrap"));
+            let actual: Vec<_> = command
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn flatpak_command_is_detected_from_the_requested_name() {
+        assert!(is_flatpak_command(
+            OsStr::new("flatpak"),
+            Path::new("/usr/bin/flatpak")
+        ));
+        assert!(is_flatpak_command(
+            OsStr::new("/usr/bin/flatpak"),
+            Path::new("/usr/bin/distrobox-host-exec")
+        ));
+        assert!(!is_flatpak_command(
+            OsStr::new("firefox"),
+            Path::new("/usr/bin/firefox")
+        ));
+    }
+
+    #[test]
     fn join_app_surfaces_daemon_errors() {
         let (path, server) = serve_once(Response::error("denied"));
-        let error = join_app(&path, Path::new("/usr/bin/curl"), true).unwrap_err();
+        let error = join_app(&path, Path::new("/usr/bin/curl"), None, true).unwrap_err();
         assert!(error.contains("denied"), "{error}");
         server.join().unwrap();
         let _ = fs::remove_file(&path);
@@ -530,7 +823,10 @@ mod tests {
     #[test]
     fn join_app_runs_directly_without_a_daemon_socket() {
         let path = temp_socket("missing");
-        join_app(&path, Path::new("/usr/bin/curl"), true).unwrap();
+        assert_eq!(
+            join_app(&path, Path::new("/usr/bin/curl"), None, true).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -620,7 +916,7 @@ mod tests {
     #[test]
     fn explicit_socket_missing_is_an_error() {
         let path = temp_socket("missing-explicit");
-        let error = join_app(&path, Path::new("/usr/bin/curl"), false).unwrap_err();
+        let error = join_app(&path, Path::new("/usr/bin/curl"), None, false).unwrap_err();
         assert!(error.contains("not available"), "{error}");
     }
 
@@ -640,8 +936,11 @@ mod tests {
         let path = temp_socket("refused");
         let listener = UnixListener::bind(&path).unwrap();
         drop(listener);
-        join_app(&path, Path::new("/usr/bin/curl"), true).unwrap();
-        let error = join_app(&path, Path::new("/usr/bin/curl"), false).unwrap_err();
+        assert_eq!(
+            join_app(&path, Path::new("/usr/bin/curl"), None, true).unwrap(),
+            None
+        );
+        let error = join_app(&path, Path::new("/usr/bin/curl"), None, false).unwrap_err();
         assert!(error.contains("not available"), "{error}");
         let _ = fs::remove_file(&path);
     }
@@ -654,7 +953,7 @@ mod tests {
         let path = temp_socket("not-a-directory");
         fs::write(&path, b"file").unwrap();
         let nested = path.join("control.sock");
-        let error = join_app(&nested, Path::new("/usr/bin/curl"), true).unwrap_err();
+        let error = join_app(&nested, Path::new("/usr/bin/curl"), None, true).unwrap_err();
         assert!(error.contains("failed to connect"), "{error}");
         let _ = fs::remove_file(&path);
     }
