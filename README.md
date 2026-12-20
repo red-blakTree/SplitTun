@@ -47,7 +47,7 @@ SplitTun 是面向 Linux 的 OpenConnect（AnyConnect 兼容）客户端。它�
 - Linux 与 systemd；当前验证环境为 openSUSE Tumbleweed。
 - 运行 daemon 需要 root（或 `CAP_NET_ADMIN`、`CAP_NET_BIND_SERVICE`），并能写入 `/etc/resolv.conf`、`/run/splitun`、`/var/lib/splitun`。
 - 需要 `/dev/net/tun`、`nft`（nftables >= 1.0.7，支持 `destroy` 命令）、内核策略路由能力，以及运行时 `libopenconnect`。
-- 使用应用规则还需要 cgroup v2 挂载在 `/sys/fs/cgroup`、可写 `/sys/fs/cgroup/splitun`，以及内核 nftables 的 `socket cgroupv2` 支持；Flatpak 应用规则还需要 `bwrap`（bubblewrap）。
+- 使用应用规则还需要 cgroup v2 挂载在 `/sys/fs/cgroup`、可写 `/sys/fs/cgroup/splitun`（`splitun.service` 启动前会自动创建该目录），以及内核 nftables 的 `socket cgroupv2` 支持；Flatpak 应用规则还需要 `bwrap`（bubblewrap）。
 - 从源码构建需要 stable Rust（edition 2024）、C 编译器、`pkg-config`、libopenconnect 开发文件和 libclang；只有修改前端时才需要 Node.js 与 pnpm。
 
 ## 安装
@@ -251,7 +251,8 @@ docs/                        design outline 与 Web API 契约
 - **需要重新登录 / 会话到期**：每次进入后 5 分钟无操作会要求重新输入 SplitTun 密码，页面操作会刷新倒计时；`splitun-web` 重启后会话也会失效。可在 `journalctl -u splitun-web -n 20` 查看访问 URL。
 - **登录接口返回 429**：60 秒内失败次数达到上限，等待窗口结束即可；请确认输入的是 SplitTun 密码。
 - **域名分流不生效**：先在“概览”确认 DNS 已接管；检查 `/etc/resolv.conf`、daemon 日志和 `/var/lib/splitun/resolv.conf.backup`。systemd-resolved 的 NSS 路径、DoH/DoT/ECH 或已缓存的解析结果不受本机 DNS 接管控制。
-- **应用规则不生效**：确认使用 `splitun-launch` 启动（Flatpak 使用 `splitun-launch flatpak run <app-id>`），且 `/sys/fs/cgroup` 为 cgroup v2、`/sys/fs/cgroup/splitun` 可写；可用 `cat /proc/<pid>/cgroup` 检查进程所属 cgroup。
+- **应用规则不生效**：确认使用 `splitun-launch` 启动（Flatpak 使用 `splitun-launch flatpak run <app-id>`），且 `/sys/fs/cgroup` 为 cgroup v2、`/sys/fs/cgroup/splitun` 存在且可写；可用 `cat /proc/<pid>/cgroup` 检查进程所属 cgroup。
+- **报 `failed to create cgroup directory /sys/fs/cgroup/splitun: Permission denied`**：daemon 的 systemd 单元只保留 `CAP_NET_ADMIN`、`CAP_NET_BIND_SERVICE`，不能在权限为 `0555` 的 `/sys/fs/cgroup` 下自行创建目录；当前 `splitun.service` 会在启动前以 root 权限创建它。更新单元后执行 `sudo systemctl daemon-reload`，或临时执行 `sudo mkdir -p /sys/fs/cgroup/splitun` 后重试。
 - **一直显示“断开中”**：说明网络/DNS 清理仍在后台重试；在“设置”查看清理错误与 `cleanup_pending`，确认 daemon 有 nft/路由/解析器权限。daemon 会持续重试直到收敛。
 - **Web 无法连接 daemon**：确认 `splitun.socket` 已启用、当前用户属于 `splitun` 组，或手动模式下 daemon 以 `--stay-alive` 运行。
 - **断开后 Web 提示 `Connection refused` / `splitun.socket` 显示 `service-start-limit-hit`**：daemon 按请求按需启停，旧版 `splitun.service` 未关闭 systemd 的启动频率限制，页面刷新产生的多次快速启停会触发 `StartLimitBurst=5/10s` 并让 socket 进入 failed。更新到带 `StartLimitIntervalSec=0` 的单元后执行 `sudo systemctl daemon-reload && sudo systemctl reset-failed splitun.service splitun.socket && sudo systemctl start splitun.socket`。
