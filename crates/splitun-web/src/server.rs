@@ -54,6 +54,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/system", get(get_system))
         .route("/api/v1/vault", get(get_vault))
         .route("/api/v1/logout", post(logout))
+        .route("/api/v1/session/touch", post(touch_session))
         .route("/api/v1/servers", get(get_servers))
         .route("/api/v1/profiles", get(get_profiles).post(create_profile))
         .route(
@@ -456,11 +457,30 @@ async fn login(
     }
     let cache = Arc::clone(&state.vault);
     tokio::spawn(async move {
-        tokio::time::sleep(UNLOCK_TTL).await;
-        cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear_if_generation(generation);
+        loop {
+            let wait = {
+                let mut cache = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if cache.generation() != generation || cache.is_locked() {
+                    break;
+                }
+                match cache.expires_in_seconds() {
+                    Some(seconds) => Duration::from_secs(seconds.max(1)),
+                    None => break,
+                }
+            };
+            tokio::time::sleep(wait).await;
+            let mut cache = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if cache.generation() != generation {
+                break;
+            }
+            // is_locked() prunes the key at the idle deadline. Activity may have
+            // extended it, in which case the loop re-arms for the new deadline.
+            let _ = cache.is_locked();
+        }
     });
     let session = auth::generate_token();
     state
@@ -499,6 +519,23 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
         HeaderValue::from_static("splitun_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
     );
     Ok(response)
+}
+
+/// Keep an already unlocked session alive after authenticated user activity.
+async fn touch_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session = auth::session_cookie(&headers)
+        .ok_or_else(|| ApiError::Unauthorized("authentication required".into()))?;
+    if !auth::touch_activity(&state, &session, Instant::now()) {
+        return Err(ApiError::Unauthorized("authentication required".into()));
+    }
+    let expires_in_seconds = vault_lock(&state).expires_in_seconds();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "expires_in_seconds": expires_in_seconds,
+    })))
 }
 
 async fn index_handler() -> Result<Response, ApiError> {
@@ -2063,5 +2100,27 @@ mod tests {
         assert_eq!(limited, 1);
         daemon.await.unwrap();
         let _ = std::fs::remove_file(&socket);
+    }
+
+    #[tokio::test]
+    async fn session_touch_refreshes_the_idle_deadline() {
+        let port = 8787;
+        let state = authenticated_state(
+            DaemonClient::new(PathBuf::from("/nonexistent/splitun.sock")),
+            port,
+        );
+        let app = build_router(state);
+        let response = app
+            .oneshot(
+                authorized(Method::POST, "/api/v1/session/touch", port)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, json) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["ok"], true);
+        assert!(json["expires_in_seconds"].as_u64().unwrap() >= 295);
     }
 }

@@ -12,7 +12,7 @@
 - Web 仅本机使用：仅监听 `127.0.0.1`，单管理员。
 - 认证先做账号 + 密码；SSO 暂不做。
 - 首版支持记住密码：SplitTun 密码加密文件保存；也可选择不记住，仅本次输入。
-- 每次进入 Web 都需要输入 SplitTun 密码；该密码同时用于登录与解密 profile 的服务器地址、用户名、已保存密码与自动获取的服务器列表。Web 进程内存缓存解锁密钥（Argon2id 派生结果），自登录起绝对 5 分钟失效，到期后会话失效并要求重新输入。
+- 每次进入 Web 都需要输入 SplitTun 密码；该密码同时用于登录与解密 profile 的服务器地址、用户名、已保存密码与自动获取的服务器列表。Web 进程内存缓存解锁密钥（Argon2id 派生结果），5 分钟无操作后失效，到期后会话失效并要求重新输入。
 - 每次连接成功后自动解析 VPN 服务器下发的 AnyConnect XML `ServerList`，加密保存并在 Web 展示。
 - 单 VPN 实例，多 profile 切换。
 - 未启用 VPN 时 daemon 不运行；连接请求由 systemd socket activation 按需拉起，VPN 关闭后退出。
@@ -76,7 +76,7 @@
 - 账号密码默认只存内存，`zeroize` 清零；日志与 API 脱敏。
 - 密码不通过命令行参数传递，由 libopenconnect 认证表单回调从内存传入。
 - Web 与 daemon 仅 Unix socket 通信；daemon 用 `SO_PEERCRED` 校验调用方 UID/组。Web 仅监听 `127.0.0.1`，用 Origin/CSRF 校验与 SplitTun 密码登录保护页面（旧启动 token 机制已移除）。
-- profile 的服务器地址、用户名、记住的密码与自动获取的服务器列表用 SplitTun 密码加密文件：Argon2id 派生密钥 + AES-256-GCM，文件权限 600；SplitTun 密码不落盘。Web 登录后仅在内存缓存派生密钥，绝对 5 分钟（从登录成功起算）后清零，登出立即清零；daemon 按需启动时由 Web 经 UDS 传递解锁密钥。旧格式配置的明文凭据在首次成功验证 SplitTun 密码时迁移并清除，迁移前界面/API 不提供读取路径。
+- profile 的服务器地址、用户名、记住的密码与自动获取的服务器列表用 SplitTun 密码加密文件：Argon2id 派生密钥 + AES-256-GCM，文件权限 600；SplitTun 密码不落盘。Web 登录后仅在内存缓存派生密钥，5 分钟无操作后清零，登出立即清零；daemon 按需启动时由 Web 经 UDS 传递解锁密钥。旧格式配置的明文凭据在首次成功验证 SplitTun 密码时迁移并清除，迁移前界面/API 不提供读取路径。
 
 ## 7. Web 管理面
 - 页面：概览、VPN 配置、分流规则、应用选择、日志、设置。
@@ -122,7 +122,7 @@
 - 应用分流对不可迁移进程失效。
 - 内核依赖：cgroup v2、nftables、策略路由、TUN。
 - 按需启动依赖 systemd socket activation；容器内无 systemd 无法端到端验证；无 systemd 环境不支持自动拉起。
-- Web 内存缓存解锁密钥：同用户进程可读、Web 被攻破即失守；用绝对 5 分钟 TTL、到期/登出清零、禁止落盘与日志来缩小窗口。
+- Web 内存缓存解锁密钥：同用户进程可读、Web 被攻破即失守；用 5 分钟空闲 TTL、到期/登出清零、禁止落盘与日志来缩小窗口。
 
 ## 12. 技术栈
 - 语言：Rust stable（edition 2024），首版仅 Linux。
@@ -146,7 +146,7 @@
 - 测试：`cargo test`；网络集成测试在 `ip netns` 中运行（需特权）；CI 至少跑 fmt / clippy / test。
 
 ## 13. 设计哲学
-1. 单特权面：只有 daemon 触碰内核网络接口并执行 VPN；Web 非特权，只能通过 UDS 提交意图。例外：解锁密钥可在 Web 内存缓存最多 5 分钟（绝对 TTL）。
+1. 单特权面：只有 daemon 触碰内核网络接口并执行 VPN；Web 非特权，只能通过 UDS 提交意图。例外：解锁密钥可在 Web 内存缓存，5 分钟无操作后失效（空闲 TTL）。
 2. 声明式收敛：会话运行期间 daemon 内存是唯一真相（连接状态不持久化）；每次变更编译完整期望状态（路由、规则、DNS），整份应用，失败回滚；启动时可幂等重复执行以清理残留。
 3. 默认安全：白名单默认直连；断线按 kill switch fail-closed（M4）；密码只在内存或加密库中，日志脱敏，不落命令行。
 4. 复用边界清晰：协议交给 libopenconnect（FFI 动态链接）；安全封装层集中处理 unsafe 与回调边界，回调内 catch_unwind，不把 FFI 细节扩散到 daemon；接受库崩溃可能拖垮 daemon 的风险，靠幂等启动收敛与进程重启兜底。
@@ -183,7 +183,7 @@
 - 每次启动先幂等清理残留 tun/nft/ip rule/DNS，再进入未连接状态；关闭 VPN 时 CANCEL 会话 → 清理网络/DNS → 清空本次密码 → 回复/推送 → 退出。连接失败同样清理后退出。
 - 清理失败时保留可重试状态并返回错误；关闭 DNS/监听任务后再完成退出，避免端口和状态残留。
 - 查询类请求也会触发启动，daemon 返回未连接后退出。
-- 凭据影响：daemon 退出即锁定密码库；Web 缓存的解锁密钥在登录后 5 分钟内（绝对 TTL）仍可自动解锁新启动的 daemon，过期后需重输 SplitTun 密码。已建立的 VPN 会话不因缓存失效中断。keyring/TPM 后续可选。
+- 凭据影响：daemon 退出即锁定密码库；Web 缓存的解锁密钥在 5 分钟无操作内（空闲 TTL）仍可自动解锁新启动的 daemon，过期后需重输 SplitTun 密码。已建立的 VPN 会话不因缓存失效中断。keyring/TPM 后续可选。
 - 依赖：首版要求 systemd 才能自动拉起；无 systemd 环境需手动启动 daemon（容器内无 systemd，生命周期用直接启动测试，socket activation 在宿主机验证）。
 
 ## 16. M1 限制与收敛计划

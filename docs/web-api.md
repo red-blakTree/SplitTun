@@ -44,9 +44,13 @@ nosniff` 与 CSP（禁止内联脚本、外网资源）。
   - 解锁开始时记录当前缓存 generation；验证期间若缓存被其他登录/过期改变，返回 409
     且不写入密钥。
 - `POST /api/v1/logout`（需认证/会话）→ `{"ok":true}`，清除当前会话 cookie 并立即清零缓存密钥。
+- `POST /api/v1/session/touch`（需认证/会话）→ `{"ok":true,"expires_in_seconds":300}`，
+  刷新会话与解锁密钥的 5 分钟空闲计时；不访问 daemon。前端在用户操作时节流调用。
 
-每个会话自登录起绝对有效 300 秒，与缓存解锁密钥同时失效，并绑定到签发时的解锁密钥
-generation；密钥被锁定、过期或重新登录后，旧会话不会重新生效。Web 最多保留 64 个会话
+每个会话在 5 分钟无操作后失效，与缓存解锁密钥同时失效，并绑定到签发时的解锁密钥
+generation；页面操作会节流调用 `POST /api/v1/session/touch` 刷新会话与密钥的空闲计时，
+普通 API 请求不延长空闲计时；密钥被锁定、过期或重新登录后，旧会话不会重新生效。
+Web 最多保留 64 个会话
 （满了淘汰最旧会话）；进程重启后全部失效。登录失败在 60 秒窗口内累计 10 次后，
 `POST /api/v1/login` 返回 429，窗口过后自动恢复；并发登录按顺序验证，不会绕过计数。
 
@@ -70,7 +74,8 @@ generation；密钥被锁定、过期或重新登录后，旧会话不会重新�
 ## SplitTun 密码 / 加密数据
 
 派生密钥（Argon2id，参数取自 daemon 返回的 vault 元数据）只保存在
-`splitun-web` 内存中，自登录成功起绝对 300 秒后清零；退出登录立即清零。
+`splitun-web` 内存中，5 分钟无操作后清零；页面操作会通过 `touch` 接口刷新空闲计时，
+退出登录立即清零。
 daemon 不缓存密钥，Web 仅在需要时通过 UDS 单次传递。SplitTun 密码同时用于登录与解密
 profile 的 `server_url`、`username`、已保存的 VPN 密码以及自动获取的服务器列表；
 `config.toml` 只保存 profile 的 `id`、`name`、`remember_password` 与规则。
@@ -202,7 +207,7 @@ priority 排序显示，并提供上移/下移（交换相邻 priority）。
 
 1. 概览：启动连接/断开连接（选择 profile 并输入可选密码）、连接状态、当前 profile、规则数量、DNS 接管/缓存摘要、最近日志。
 2. VPN 配置：profile 列表与新建/编辑/删除；`remember_password` 开关与
-   密码输入（密码只提交给 API，不写入 localStorage）；绝对 300 秒倒计时；
+   密码输入（密码只提交给 API，不写入 localStorage）；5 分钟无操作倒计时；
    自动获取的服务器列表与一键新建 profile；连接/断开按钮。
 3. 分流规则：规则表格（priority、类型、匹配模式、动作、启用），新增/编辑/
    删除、上移/下移（交换相邻 priority）、启用开关。
@@ -215,5 +220,6 @@ priority 排序显示，并提供上移/下移（交换相邻 priority）。
 
 认证流程：加载后先调用 `GET /api/v1/auth/status` 与 `GET /api/v1/system`，401 时显示
 SplitTun 密码登录页并调用 `POST /api/v1/login`（首次设置密码时 `create=true`）；成功后
-加载各页面数据，五分钟后或任意 401 时回到登录页。所有 `fetch` 使用
+加载各页面数据，无操作五分钟后或任意 401 时回到登录页。页面操作会节流调用
+`POST /api/v1/session/touch` 刷新空闲计时。所有 `fetch` 使用
 `credentials: "same-origin"`。

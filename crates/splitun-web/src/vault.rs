@@ -1,7 +1,7 @@
 //! Argon2id key derivation and the Web-side unlock key cache.
 //!
-//! The derived key never touches disk. It is kept in memory for an absolute
-//! five minutes from a successful unlock and zeroized on lock or expiry.
+//! The derived key never touches disk. It is kept in memory until five minutes
+//! pass without authenticated activity and zeroized on lock or expiry.
 
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use splitun_protocol::VaultInfo;
 use zeroize::Zeroizing;
 
-/// Absolute lifetime of a cached unlock key, from successful unlock.
+/// Idle lifetime of a cached unlock key.
 pub const UNLOCK_TTL: Duration = Duration::from_secs(300);
 const KEY_LEN: usize = 32;
 
@@ -53,6 +53,16 @@ impl VaultCache {
         self.key
             .as_ref()
             .map(|key| Zeroizing::new(key.as_str().to_owned()))
+    }
+
+    /// Extend the idle expiry after authenticated activity.
+    pub fn touch(&mut self, now: Instant) -> bool {
+        self.prune(now);
+        if self.key.is_none() {
+            return false;
+        }
+        self.expires_at = Some(now + UNLOCK_TTL);
+        true
     }
 
     pub fn unlock(&mut self, key: VaultKey, now: Instant) -> u64 {
@@ -100,16 +110,6 @@ impl VaultCache {
             .map(|expires_at| expires_at.saturating_duration_since(now).as_secs())
     }
 
-    /// Clear the cached key only if it still belongs to `generation`; a timer
-    /// scheduled for an earlier unlock must not clear a newer unlock.
-    pub fn clear_if_generation(&mut self, generation: u64) {
-        if self.generation == generation {
-            self.generation = self.generation.wrapping_add(1);
-            self.key = None;
-            self.expires_at = None;
-        }
-    }
-
     fn prune(&mut self, now: Instant) {
         if self.expires_at.is_some_and(|expires_at| now >= expires_at) {
             self.key = None;
@@ -146,14 +146,13 @@ mod tests {
     }
 
     #[test]
-    fn key_is_cleared_on_lock_and_expiry() {
+    fn key_is_cleared_on_lock() {
         let mut cache = VaultCache::new();
         assert!(cache.is_locked());
-        let generation = cache.unlock(Zeroizing::new("key".into()), Instant::now());
+        cache.unlock(Zeroizing::new("key".into()), Instant::now());
         assert!(cache.key().is_some());
         cache.lock();
         assert!(cache.key().is_none());
-        cache.clear_if_generation(generation);
         assert!(cache.is_locked());
     }
 
@@ -190,23 +189,24 @@ mod tests {
     }
 
     #[test]
-    fn stale_timer_does_not_clear_newer_unlock() {
-        let mut cache = VaultCache::new();
-        let old = cache.unlock(Zeroizing::new("old".into()), Instant::now());
-        let new = cache.unlock(Zeroizing::new("new".into()), Instant::now());
-        assert_ne!(old, new);
-        cache.clear_if_generation(old);
-        assert!(cache.key().is_some());
-        cache.clear_if_generation(new);
-        assert!(cache.key().is_none());
-    }
-
-    #[test]
-    fn expiry_is_absolute_and_reported() {
+    fn unlock_with_past_timestamp_is_expired() {
         let mut cache = VaultCache::new();
         let past = Instant::now() - UNLOCK_TTL - Duration::from_secs(1);
         cache.unlock(Zeroizing::new("key".into()), past);
         assert!(cache.key().is_none());
+        assert!(cache.is_locked());
+    }
+
+    #[test]
+    fn activity_extends_the_idle_expiry() {
+        let now = Instant::now();
+        let mut cache = VaultCache::new();
+        let generation = cache.unlock(Zeroizing::new("key".into()), now);
+        let active = now + Duration::from_secs(240);
+        assert!(cache.touch(active));
+        assert_eq!(cache.generation(), generation);
+        assert_eq!(cache.expires_at, Some(active + UNLOCK_TTL));
+        assert!(!cache.touch(active + UNLOCK_TTL));
         assert!(cache.is_locked());
     }
 }

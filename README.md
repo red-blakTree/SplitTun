@@ -16,8 +16,8 @@ SplitTun 是面向 Linux 的 OpenConnect（AnyConnect 兼容）客户端。它�
 - **Kill switch**：连接中、重连中和断线退避期间，对规则内已知 IPv4 流量及 VPN 应用 cgroup 执行丢弃，DNS 查询 fail-closed。
 - **IPv6 安全默认**：IPv6 不建立隧道；命中 VPN 规则的域名与应用的 IPv6 流量被丢弃。
 - **传输保护**：VPN 服务器及代理传输端点走 bypass；通过 `SO_MARK` 和预解析端点避免隧道自环。
-- **Web 管理界面**：概览、VPN 配置、分流规则、应用选择、日志、设置六个页面；状态经 `/api/v1/events` 实时推送，空闲时不轮询 daemon。每次进入都需要输入 SplitTun 密码，自登录起绝对 5 分钟自动锁定。
-- **密码库**：SplitTun 密码经 Argon2id 派生密钥，AES-256-GCM 加密保存 profile 的服务器地址、用户名、“记住密码”的 VPN 密码与服务器列表；解锁密钥只在 Web 内存缓存 300 秒，到期或退出登录立即清零。
+- **Web 管理界面**：概览、VPN 配置、分流规则、应用选择、日志、设置六个页面；状态经 `/api/v1/events` 实时推送，空闲时不轮询 daemon。每次进入都需要输入 SplitTun 密码，5 分钟无操作后自动锁定。
+- **密码库**：SplitTun 密码经 Argon2id 派生密钥，AES-256-GCM 加密保存 profile 的服务器地址、用户名、“记住密码”的 VPN 密码与服务器列表；解锁密钥只在 Web 内存缓存，5 分钟无操作后清零，退出登录立即清零。
 - **自动获取服务器列表**：每次连接成功后解析 VPN 服务器下发的 AnyConnect XML 配置中的 `ServerList`，在“VPN 配置”页展示，可一键用于新建 profile。
 - **持久化与日志**：配置、规则、密码库、DNS 恢复状态和 daemon 日志保存在 `/var/lib/splitun`。
 - **按需启动**：通过 systemd socket activation 启停 daemon；无会话且请求处理完成后退出。
@@ -137,7 +137,7 @@ Web 必须能连接控制 socket（root、同 UID 或 `splitun` 组）。`splitu
    journalctl -u splitun-web -n 20
    ```
 
-   打开打印出的 `http://127.0.0.1:8787/`。首次进入时设置 SplitTun 密码（至少 8 个字符）；之后每次进入都需要输入该密码。登录会话与解锁密钥自登录起绝对有效 5 分钟，到期后自动回到登录页。
+   打开打印出的 `http://127.0.0.1:8787/`。首次进入时设置 SplitTun 密码（至少 8 个字符）；之后每次进入都需要输入该密码。登录会话与解锁密钥共享空闲计时，页面操作会刷新倒计时，5 分钟无操作后自动回到登录页。
 
 2. 打开“VPN 配置”创建 profile。服务器地址、用户名与密码都由 SplitTun 密码加密保存；开启“记住密码”后连接时无需再次输入 VPN 密码，否则每次连接时输入密码。
 3. 打开“分流规则”添加域名或应用规则。默认所有流量直连，只有命中 VPN 规则的流量进入隧道。
@@ -204,8 +204,8 @@ Web 必须能连接控制 socket（root、同 UID 或 `splitun` 组）。`splitu
 ## 安全模型
 
 - **权限边界**：只有 daemon 触碰内核网络、VPN 和 `/etc/resolv.conf`；Web 以非特权身份运行，通过 Unix socket 提交请求。控制 socket 使用 `SO_PEERCRED`/`SO_PEERGROUPS` 校验 UID 和组。
-- **Web 访问**：只监听 `127.0.0.1`，校验 Host/Origin；每次进入都用 SplitTun 密码登录，成功后才设置 HttpOnly、SameSite=Strict 会话 cookie；会话与解锁密钥自登录起绝对 5 分钟失效、最多 64 个会话；登录失败有速率限制。旧版本启动 token 机制已移除。
-- **SplitTun 密码 / 密码库**：SplitTun 密码只在 Web 派生密钥并缓存最多 300 秒，到期或退出登录立即清零；daemon 不缓存密钥，只在单次请求中使用。服务器地址、用户名、已保存密码与服务器列表只存在于加密的 `vault.json`，Web 界面与 API 在登录成功前不提供任何读取路径。旧格式（`schema_version = 1`）中的明文服务器地址/用户名会在首次成功验证 SplitTun 密码时原子迁入密码库并从 `config.toml` 清除；迁移前旧文件仅 root 可读，且不会显示在界面/API 中。密码与密钥不写入浏览器存储，日志脱敏。
+- **Web 访问**：只监听 `127.0.0.1`，校验 Host/Origin；每次进入都用 SplitTun 密码登录，成功后才设置 HttpOnly、SameSite=Strict 会话 cookie；会话与解锁密钥在 5 分钟无操作后失效、最多 64 个会话；登录失败有速率限制。旧版本启动 token 机制已移除。
+- **SplitTun 密码 / 密码库**：SplitTun 密码只在 Web 派生密钥并缓存，5 分钟无操作后清零，退出登录立即清零；daemon 不缓存密钥，只在单次请求中使用。服务器地址、用户名、已保存密码与服务器列表只存在于加密的 `vault.json`，Web 界面与 API 在登录成功前不提供任何读取路径。旧格式（`schema_version = 1`）中的明文服务器地址/用户名会在首次成功验证 SplitTun 密码时原子迁入密码库并从 `config.toml` 清除；迁移前旧文件仅 root 可读，且不会显示在界面/API 中。密码与密钥不写入浏览器存储，日志脱敏。
 - **传输保护**：VPN 服务器主机名在认证前通过直连 DNS 解析，端点加入 nftables bypass；传输 socket 设置 `SO_MARK=0x54`，设置失败会终止当前会话（fail-closed）。依赖库使用代理时，传输端点按观察到的 socket 对端保护，不单独解析代理主机名。
 - **泄漏防护**：VPN 匹配的 IPv6 流量丢弃；CNAME 关联不会把 VPN 目标降级为直连；规则域名 AAAA 查询返回空答案；断线期间保持 Kill switch。
 - **解析器恢复**：备份和元数据持久化在 `/var/lib/splitun`，启动时从持久目录恢复并处理旧 `/run` 遗留状态；恢复时写入前后复核，不覆盖检测到的外部改写（仍存在极小的 rename 竞态窗口）。
@@ -244,7 +244,7 @@ docs/                        design outline 与 Web API 契约
 
 ## 故障排查
 
-- **需要重新登录 / 会话到期**：每次进入与登录后 5 分钟都会要求重新输入 SplitTun 密码；`splitun-web` 重启后会话也会失效。可在 `journalctl -u splitun-web -n 20` 查看访问 URL。
+- **需要重新登录 / 会话到期**：每次进入后 5 分钟无操作会要求重新输入 SplitTun 密码，页面操作会刷新倒计时；`splitun-web` 重启后会话也会失效。可在 `journalctl -u splitun-web -n 20` 查看访问 URL。
 - **登录接口返回 429**：60 秒内失败次数达到上限，等待窗口结束即可；请确认输入的是 SplitTun 密码。
 - **域名分流不生效**：先在“概览”确认 DNS 已接管；检查 `/etc/resolv.conf`、daemon 日志和 `/var/lib/splitun/resolv.conf.backup`。systemd-resolved 的 NSS 路径、DoH/DoT/ECH 或已缓存的解析结果不受本机 DNS 接管控制。
 - **应用规则不生效**：确认使用 `splitun-launch` 启动，且 `/sys/fs/cgroup` 为 cgroup v2、`/sys/fs/cgroup/splitun` 可写；可用 `cat /proc/<pid>/cgroup` 检查进程所属 cgroup。
@@ -265,7 +265,7 @@ docs/                        design outline 与 Web API 契约
 - 清理失败会后台重试直到成功；若 nft/路由/DNS 永久失败，daemon 会停留在 `disconnecting` 等待收敛，SIGTERM 也需等待清理完成。
 - 服务器证书只使用系统信任校验，不接受未知证书。认证支持账号 + 密码表单（用户名和密码可分步提交）；认证组下拉使用服务器默认选中项；含 Token/二次验证、SSO/SAML 或未知字段的表单会显式报错。控制请求和认证上下文中的密码会清零，但 libopenconnect 库内部持有的副本无法清零。
 - SplitTun 密码没有自动重置流程；遗忘后只能删除 `/var/lib/splitun/vault.json`。
-- `splitun-web` 是本地单管理员界面；会话 cookie 保存在 Web 进程内存中，重启 Web 后需要重新输入 SplitTun 密码。解锁密钥自登录起绝对 300 秒后清零，到期后整个 Web 会话失效。
+- `splitun-web` 是本地单管理员界面；会话 cookie 保存在 Web 进程内存中，重启 Web 后需要重新输入 SplitTun 密码。解锁密钥在 5 分钟无操作后清零，到期后整个 Web 会话失效。
 - 旧配置迁移需要首次成功输入 SplitTun 密码后才能完成；迁移前旧格式明文仅 root 可读，界面与 API 不显示这些数据。服务器列表只在 VPN 服务器下发 XML `ServerList` 时更新；服务器不下发时列表为空。
 - 从保护界面上看，SplitTun 依赖本机用户权限与密码：能读取 `/var/lib/splitun` 的 root 用户在迁移完成前仍能看到旧格式文件中的明文。
 - RPM 构建在 GitHub Actions 的 Ubuntu runner 上完成；若目标发行版的 glibc/libopenconnect ABI 与 Ubuntu runner 不兼容，请从源码构建或自行打包。

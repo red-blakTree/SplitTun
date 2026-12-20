@@ -17,8 +17,8 @@ use crate::server::AppState;
 use crate::vault::UNLOCK_TTL;
 
 pub const SESSION_COOKIE: &str = "splitun_session";
-/// Absolute lifetime of a browser session from login. A session is tied to the
-/// cached unlock key and always expires together with it.
+/// Idle lifetime of a browser session. A session is tied to the cached unlock
+/// key and expires when either side has seen no activity for this long.
 pub const SESSION_TTL: Duration = UNLOCK_TTL;
 /// Upper bound on live sessions; the oldest session is evicted when full.
 pub const MAX_SESSIONS: usize = 64;
@@ -26,10 +26,10 @@ pub const MAX_SESSIONS: usize = 64;
 pub const MAX_LOGIN_FAILURES: usize = 10;
 pub const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 
-/// In-memory browser sessions with an absolute TTL and a hard capacity cap.
+/// In-memory browser sessions with an idle TTL and a hard capacity cap.
 #[derive(Default)]
 pub struct SessionStore {
-    issued: HashMap<String, (Instant, u64)>,
+    last_used: HashMap<String, (Instant, u64)>,
 }
 
 impl SessionStore {
@@ -42,23 +42,23 @@ impl SessionStore {
     }
 
     fn insert_at(&mut self, token: String, generation: u64, now: Instant) {
-        self.issued
-            .retain(|_, (issued, _)| now.saturating_duration_since(*issued) < SESSION_TTL);
-        self.issued.remove(&token);
-        if self.issued.len() >= MAX_SESSIONS
+        self.last_used
+            .retain(|_, (last_used, _)| now.saturating_duration_since(*last_used) < SESSION_TTL);
+        self.last_used.remove(&token);
+        if self.last_used.len() >= MAX_SESSIONS
             && let Some(oldest) = self
-                .issued
+                .last_used
                 .iter()
-                .min_by_key(|(_, (issued, _))| *issued)
+                .min_by_key(|(_, (last_used, _))| *last_used)
                 .map(|(token, _)| token.clone())
         {
-            self.issued.remove(&oldest);
+            self.last_used.remove(&oldest);
         }
-        self.issued.insert(token, (now, generation));
+        self.last_used.insert(token, (now, generation));
     }
 
     pub fn remove(&mut self, token: &str) {
-        self.issued.remove(token);
+        self.last_used.remove(token);
     }
 
     pub fn contains(&mut self, token: &str, generation: u64) -> bool {
@@ -66,11 +66,27 @@ impl SessionStore {
     }
 
     fn contains_at(&mut self, token: &str, generation: u64, now: Instant) -> bool {
-        self.issued
-            .retain(|_, (issued, _)| now.saturating_duration_since(*issued) < SESSION_TTL);
-        self.issued
+        self.last_used
+            .retain(|_, (last_used, _)| now.saturating_duration_since(*last_used) < SESSION_TTL);
+        self.last_used
             .get(token)
             .is_some_and(|(_, session_generation)| *session_generation == generation)
+    }
+
+    pub fn touch(&mut self, token: &str, generation: u64, now: Instant) -> bool {
+        self.touch_at(token, generation, now)
+    }
+
+    fn touch_at(&mut self, token: &str, generation: u64, now: Instant) -> bool {
+        self.last_used
+            .retain(|_, (last_used, _)| now.saturating_duration_since(*last_used) < SESSION_TTL);
+        self.last_used
+            .get_mut(token)
+            .filter(|(_, session_generation)| *session_generation == generation)
+            .map(|(last_used, _)| {
+                *last_used = now;
+            })
+            .is_some()
     }
 }
 
@@ -163,8 +179,8 @@ pub fn session_cookie(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-/// A session is live only while its cookie is known and the cached unlock key
-/// has not expired.
+/// A session is live only while its cookie is known and neither it nor the
+/// cached unlock key has expired from inactivity.
 pub fn session_is_live(state: &AppState, session: &str) -> bool {
     let generation = {
         let mut cache = state
@@ -181,6 +197,25 @@ pub fn session_is_live(state: &AppState, session: &str) -> bool {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .contains(session, generation)
+}
+
+/// Extend both idle deadlines after an explicit user-activity signal.
+pub fn touch_activity(state: &AppState, session: &str, now: Instant) -> bool {
+    let generation = {
+        let mut cache = state
+            .vault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.is_locked() || !cache.touch(now) {
+            return false;
+        }
+        cache.generation()
+    };
+    state
+        .sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .touch(session, generation, now)
 }
 
 /// Middleware applied to every request: reject unexpected Host headers so a
@@ -209,15 +244,17 @@ pub async fn auth_guard(State(state): State<AppState>, request: Request, next: N
             Some(cache.generation())
         }
     };
-    let cookie_ok = cookie.as_deref().is_some_and(|cookie| {
-        generation.is_some_and(|generation| {
-            state
-                .sessions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .contains(cookie, generation)
-        })
-    });
+    let Some(generation) = generation else {
+        return error_response(StatusCode::UNAUTHORIZED, "authentication required");
+    };
+    let Some(cookie) = cookie else {
+        return error_response(StatusCode::UNAUTHORIZED, "authentication required");
+    };
+    let cookie_ok = state
+        .sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&cookie, generation);
     if !cookie_ok {
         return error_response(StatusCode::UNAUTHORIZED, "authentication required");
     }
@@ -287,7 +324,11 @@ mod tests {
         store.insert_at("old".into(), 1, now);
         assert!(store.contains_at("old", 1, now + SESSION_TTL - Duration::from_secs(1)));
         assert!(!store.contains_at("old", 2, now + SESSION_TTL - Duration::from_secs(1)));
-        assert!(!store.contains_at("old", 1, now + SESSION_TTL));
+        assert!(store.touch_at("old", 1, now + SESSION_TTL - Duration::from_secs(1)));
+        assert!(store.contains_at("old", 1, now + SESSION_TTL + Duration::from_secs(1)));
+        assert!(store.touch_at("old", 1, now + 2 * SESSION_TTL - Duration::from_secs(2)));
+        assert!(store.contains_at("old", 1, now + 2 * SESSION_TTL + Duration::from_secs(1)));
+        assert!(!store.contains_at("old", 1, now + 3 * SESSION_TTL - Duration::from_secs(2)));
 
         let mut store = SessionStore::new();
         for index in 0..MAX_SESSIONS {
