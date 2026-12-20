@@ -2,7 +2,7 @@
 
 ## 1. 目标
 - 建立并维持 OpenConnect（AnyConnect 兼容）隧道。
-- 分流：按域名或应用名称决定流量走 VPN 还是直连。
+- 分流：按域名、应用或 Flatpak 应用决定流量走 VPN 还是直连。
 - 默认采用**白名单模式**：默认直连，仅命中规则的流量走 VPN。
 - 以 Web 方式管理配置、规则、连接状态与日志。
 
@@ -48,7 +48,7 @@
 - 每条规则编译为对应路径。
 
 ### 5.2 按网站（域名）
-- 规则：域名使用 Rust 正则表达式，对规范化域名整串匹配并忽略大小写（如 `^example\.com$`、`^.+\.example\.com$`）；应用规则仍按文件名或绝对路径匹配。
+- 规则：域名使用 Rust 正则表达式，对规范化域名整串匹配并忽略大小写（如 `^example\.com$`、`^.+\.example\.com$`）；应用规则按文件名、绝对路径或 Flatpak 应用 ID 匹配。
 - 主方案：本地 DNS 拦截，命中域名由 VPN 侧 DNS 解析，真实 IP 写入 nftables set。
 - 补充：按规则域名周期预解析。
 - 解析器接管：后续需适配宿主解析器管理方式（NetworkManager、dnsmasq、systemd-resolved）；接管要可恢复且能检测外部改写，恢复时不得覆盖外部新配置。M1 仅支持可控的普通 `resolv.conf`，适配作为 M5 收敛项。
@@ -58,11 +58,12 @@
 
 ### 5.3 按应用
 - 匹配 `/proc/<pid>/exe` 的文件名或绝对路径。
+- 支持 Flatpak：按 Flatpak 应用 ID 匹配；`splitun-launch flatpak run <app-id>` 会把应用 ID 与 `flatpak` 可执行文件一起交给 daemon，`/proc/<pid>/root/.flatpak-info` 用于扫描运行中的 Flatpak 应用。launcher 通过 `bwrap` 隐藏 systemd 用户会话，阻止 Flatpak 创建 `app-flatpak-*.scope` 把应用移出 SplitTun cgroup。
 - 实现：cgroup v2 + nftables `socket cgroupv2` 匹配，daemon 提供 launcher。
 - 限制：未通过 launcher 启动且不可迁移的进程无法匹配；子进程继承。
 
 ### 5.4 规则模型
-- `Rule { match: domain|app, action: vpn|direct, priority, enabled }`。
+- `Rule { match: domain|app|flatpak, action: vpn|direct, priority, enabled }`。
 - 按优先级顺序匹配，先命中先生效；Web 支持排序。
 - 默认直连（白名单）；支持显式 direct 排除。
 - Kill switch：断线时阻断规则内流量（阶段 M4）。
@@ -119,7 +120,7 @@
 - 系统解析器接管与宿主 DNS 管理器冲突：M1 依赖普通 `resolv.conf`，外部改写会静默失效；恢复也可能覆盖外部新配置，需 M5 适配与冲突检测。
 - DNS 缓存语义错误：CNAME 目标重匹配、HTTPS/SVCB 地址提示、TTL 与临时失败处理不当会造成泄漏或旧 IP 残留。
 - 清理失败与信号竞争：网络/DNS 清理失败后进程内状态不重试会留下残留，错误必须上报且可在重启/重试中收敛。
-- 应用分流对不可迁移进程失效。
+- 应用分流对不可迁移进程失效；Flatpak 应用需经 `splitun-launch flatpak run <app-id>` 启动，已运行实例不会被迁移。
 - 内核依赖：cgroup v2、nftables、策略路由、TUN。
 - 按需启动依赖 systemd socket activation；容器内无 systemd 无法端到端验证；无 systemd 环境不支持自动拉起。
 - Web 内存缓存解锁密钥：同用户进程可读、Web 被攻破即失守；用 5 分钟空闲 TTL、到期/登出清零、禁止落盘与日志来缩小窗口。
@@ -160,7 +161,7 @@
 
 ### 扩展点
 - VPN 驱动：`VpnEngine` 抽象命令与事件；首版为 libopenconnect 实现，测试用 fake。换协议或换绑定只替换该层。
-- 分流规则：`Rule.match` 为 serde 标签枚举（首版 `domain` / `app`），后续加 CIDR、端口等类型只需加变体、匹配与 Plan 编译、Web 表单；优先级与求值语义不变，求值集中在 `policy`。
+- 分流规则：`Rule.match` 为 serde 标签枚举（当前 `domain` / `app` / `flatpak`），后续加 CIDR、端口等类型只需加变体、匹配与 Plan 编译、Web 表单；优先级与求值语义不变，求值集中在 `policy`。
 - 数据面：`policy` 产出平台无关的声明式 `Plan`，Linux `net` 模块负责编译为 nftables/路由并应用、回滚；未来平台只需新的 Plan 编译器与应用器。
 - 认证：首版仅账号密码；支持用户名/密码同表单或分步表单，认证表单与状态事件模型为后续 SSO/二次认证留出增量路径，不改会话状态机。凭据来源（本次输入与加密库）可增加新来源，不改认证流程。
 - 管理面：REST `/api/v1` 与 UDS NDJSON 共享 `splitun-protocol` 类型；CLI 或前端可复用 daemon API。新增资源与消息为增量变更，破坏性变更开 `/api/v2`。

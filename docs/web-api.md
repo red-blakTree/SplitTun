@@ -128,13 +128,15 @@ profile 字段：`id`（ASCII 字母/数字/`-`/`_`，最大 128）、`name`、`
 
 Rule JSON 与 daemon 协议一致：
 `{"match":{"type":"domain","pattern":"^.+\\.example\\.com$"},"action":"vpn","priority":10,"enabled":true}`，
-`match.type` 可为 `domain` 或 `app`；`action` 为 `vpn` 或 `direct`。
+`match.type` 可为 `domain`、`app` 或 `flatpak`；`action` 为 `vpn` 或 `direct`。
 `priority` 在全部规则中必须唯一。
 
 - `domain` 的 `pattern` 是 Rust 正则表达式，对规范化域名（小写、无末尾点）做整串匹配，
   忽略大小写；无效正则在规则校验阶段返回错误。旧版精确域名/前导点后缀模式会在 daemon
   加载配置时自动转换为等价正则并持久化（schema 1 配置在首次成功解锁时写回）。
 - `app` 仍按可执行文件名（不带 `/`）或绝对路径（以 `/` 开头）匹配。
+- `flatpak` 的 `pattern` 是 Flatpak 应用 ID（反向域名格式，例如 `org.mozilla.firefox`）；
+  需通过 `splitun-launch flatpak run <app-id>` 启动才会命中。
 
 - `GET /api/v1/rules` → `{"rules":[...]}`（按 priority 升序）
 - `PUT /api/v1/rules`，body `{"rules":[...]}` → 整表替换，返回 `{"rules":[...]}`
@@ -150,6 +152,13 @@ priority 排序显示，并提供上移/下移（交换相邻 priority）。
 
 - `GET /api/v1/apps` → `{"apps":[{"name":"curl","exe_path":"/usr/bin/curl"}]}`
   （daemon 扫描 `/proc` 得到的当前运行可执行文件，按路径去重）。
+  Flatpak 应用会额外带 `flatpak_id`，例如
+  `{"name":"firefox","exe_path":"/path/to/firefox","flatpak_id":"org.mozilla.firefox"}`；
+  Flatpak 应用由 `/proc/<pid>/root/.flatpak-info` 识别并按应用 ID 去重，处于
+  `app-flatpak-*.scope` 的辅助进程不单独列出；
+  `exe_path` 是该进程的 `/proc/<pid>/exe`（可能为沙箱内路径），匹配 Flatpak 应用请使用 `flatpak_id`。
+  Flatpak 应用需经 `splitun-launch flatpak run <app-id>` 启动；launcher 会用 `bwrap`
+  隐藏 systemd 用户会话，阻止 Flatpak 创建 `app-flatpak-*.scope` 把应用移出 SplitTun cgroup。
 - `GET /api/v1/dns` →
   ```json
   {
@@ -210,9 +219,9 @@ priority 排序显示，并提供上移/下移（交换相邻 priority）。
    密码输入（密码只提交给 API，不写入 localStorage）；5 分钟无操作倒计时；
    自动获取的服务器列表与一键新建 profile；连接/断开按钮。
 3. 分流规则：规则表格（priority、类型、匹配模式、动作、启用），新增/编辑/
-   删除、上移/下移（交换相邻 priority）、启用开关。
-4. 应用选择：展示 `/api/v1/apps` 的运行应用及一键创建 `app` 规则；展示并
-   管理已有的 app 规则。
+   删除、上移/下移（交换相邻 priority）、启用开关；类型支持 domain、app、flatpak。
+4. 应用选择：展示 `/api/v1/apps` 的运行应用及一键创建 `app` / `flatpak` 规则；
+   展示并管理已有的应用规则。
 5. 日志：历史日志（REST） + WebSocket 实时追加、级别过滤、暂停/继续、
    清空本地显示；WS 断开时给出可手动刷新的提示，不自动空闲轮询。
 6. 设置：SplitTun 密码状态、系统信息（版本、状态、kill switch、清理错误、
