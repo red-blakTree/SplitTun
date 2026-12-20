@@ -149,6 +149,8 @@ fn is_cgroup2_mount(path: &Path) -> bool {
 
 /// Idempotently remove empty rule cgroups left by an earlier daemon run. This
 /// is skipped when cgroup v2 is not mounted; busy cgroups are left untouched.
+/// The `splitun` root itself is never removed: `splitun.service` creates it
+/// with privileges the daemon lacks, and later rule cgroups need it to exist.
 pub fn cleanup_residual() -> Result<(), String> {
     if !is_cgroup2_mount(Path::new(CGROUP_MOUNT_POINT)) {
         return Ok(());
@@ -187,16 +189,6 @@ fn cleanup_root(root: &Path) -> Result<(), String> {
         if let Err(error) = remove_cgroup_dir(&path) {
             errors.push(error);
         }
-    }
-    if let Err(error) = fs::remove_dir(root)
-        && error.kind() != io::ErrorKind::NotFound
-        && !is_busy(&error)
-        && error.kind() != io::ErrorKind::DirectoryNotEmpty
-    {
-        errors.push(format!(
-            "failed to remove cgroup directory {}: {error}",
-            root.display()
-        ));
     }
     if errors.is_empty() {
         Ok(())
@@ -270,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn residual_cleanup_removes_empty_directories_only() {
+    fn residual_cleanup_removes_empty_rule_cgroups_but_keeps_root() {
         let root = temp_root("residual");
         fs::create_dir_all(root.join("empty")).unwrap();
         fs::create_dir_all(root.join("busy")).unwrap();
@@ -278,10 +270,14 @@ mod tests {
         cleanup_root(&root).unwrap();
         assert!(!root.join("empty").exists());
         assert!(root.join("busy").exists());
+        // The root must survive cleanup because the daemon cannot recreate it
+        // under the service's restricted capabilities; ExecStartPre owns it.
         assert!(root.exists());
 
         fs::remove_file(root.join("busy").join("marker")).unwrap();
         cleanup_root(&root).unwrap();
-        assert!(!root.exists());
+        assert!(!root.join("busy").exists());
+        assert!(root.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }
