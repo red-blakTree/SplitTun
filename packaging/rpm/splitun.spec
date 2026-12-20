@@ -14,7 +14,7 @@
 
 Name:           splitun
 Version:        0.1.0
-Release:        4%{?dist}
+Release:        5%{?dist}
 Summary:        OpenConnect split-tunnel client with domain and app routing
 
 License:        GPL-3.0-only
@@ -87,6 +87,10 @@ fi
 %{_tmpfilesdir}/splitun.conf
 
 %changelog
+* Sun Dec 20 2026 red_blackTree <binarytreerust@outlook.com> - 0.1.0-5
+- Lock Web sessions after five minutes of inactivity
+- Add Flatpak application-ID rules
+- Create /sys/fs/cgroup/splitun when starting the daemon
 * Thu Dec 17 2026 red_blackTree <binarytreerust@outlook.com> - 0.1.0-4
 - Correct source addresses of split-tunnel traffic with SNAT
 * Thu Dec 17 2026 red_blackTree <binarytreerust@outlook.com> - 0.1.0-3
