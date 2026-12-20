@@ -6,6 +6,7 @@ import {
   getConnection,
   getSystem,
   openStateStream,
+  reportSessionExpired,
   type ConnectionInfo,
   type ConnectionState,
   type DaemonState,
@@ -79,6 +80,7 @@ class ConnectionStore {
   private reconnectTimer: number | null = null;
   private reconnectAttempt = 0;
   private eventsActive = false;
+  private revision = 0;
 
   applySystem(system: SystemInfo): void {
     this.system = system;
@@ -95,6 +97,7 @@ class ConnectionStore {
   }
 
   applyDaemonState(next: DaemonState): void {
+    this.revision += 1;
     this.connection = next.connection;
     this.state = next.connection.state;
     this.killSwitch = next.kill_switch;
@@ -115,9 +118,22 @@ class ConnectionStore {
 
   /** 拉取 system + connection 并更新共享状态。任一请求失败时记录 lastError 并抛出首个错误。 */
   async refresh(): Promise<void> {
+    const revision = ++this.revision;
     const results = await Promise.allSettled([getSystem(), getConnection()]);
     const [systemResult, connectionResult] = results;
     let failure: unknown = null;
+    if (this.revision !== revision) {
+      if (systemResult.status === 'rejected') {
+        failure = systemResult.reason;
+      } else if (connectionResult.status === 'rejected') {
+        failure = connectionResult.reason;
+      }
+      if (failure !== null) {
+        this.lastError = errorMessage(failure);
+        throw failure;
+      }
+      return;
+    }
     if (systemResult.status === 'fulfilled') {
       this.applySystem(systemResult.value);
     } else {
@@ -137,6 +153,7 @@ class ConnectionStore {
 
   /** 退出登录后清空本地状态，避免下一个会话看到旧数据。 */
   reset(): void {
+    this.revision += 1;
     this.state = null;
     this.connection = null;
     this.system = null;
@@ -222,11 +239,17 @@ class ConnectionStore {
       // 浏览器随后会触发 close 并进入重连；这里不改动连接状态。
     };
 
-    next.onclose = () => {
+    next.onclose = (event) => {
       if (this.socket !== next) {
         return;
       }
       this.socket = null;
+      if (event.code === 4401) {
+        this.eventsActive = false;
+        this.clearReconnectTimer();
+        reportSessionExpired();
+        return;
+      }
       this.scheduleReconnect();
     };
   }

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
-  import { getLogs, openLogStream, type LogEntry } from '../lib/api';
+  import { getLogs, openLogStream, reportSessionExpired, type LogEntry } from '../lib/api';
   import { connectionStore } from '../lib/connection.svelte';
   import { friendlyErrorMessage } from '../lib/errors';
   import { formatDateTime, formatLogTime } from '../lib/format';
@@ -202,12 +202,17 @@
       }
     };
 
-    next.onclose = () => {
+    next.onclose = (event) => {
       if (socket !== next) {
         return;
       }
       socket = null;
       wsState = 'closed';
+      if (event.code === 4401) {
+        stopStream();
+        reportSessionExpired();
+        return;
+      }
       if (shouldStream) {
         scheduleReconnect();
       }
@@ -328,8 +333,10 @@
       return;
     }
     paused = false;
-    // 先结算挂起的批次（此时暂停已解除，会进入 entries），再追加暂停期间的缓冲。
-    flushPending();
+    if (pendingEntries.length > 0) {
+      buffered = [...buffered, ...pendingEntries].slice(-MAX_BUFFERED);
+      pendingEntries = [];
+    }
     if (buffered.length > 0) {
       const batch = buffered;
       buffered = [];

@@ -8,6 +8,8 @@
   import VpnProfiles from './pages/VpnProfiles.svelte';
   import {
     ApiError,
+    beginNewSession,
+    currentSessionEpoch,
     getAuthStatus,
     getServers,
     login,
@@ -92,7 +94,14 @@
     connectionStore.reset();
   }
 
-  function handleUnauthorized() {
+  function handleUnauthorized(epoch?: number) {
+    if (epoch !== undefined && epoch !== currentSessionEpoch()) {
+      return;
+    }
+    beginNewSession();
+    if (phase === 'login') {
+      return;
+    }
     if (phase === 'ready') {
       loginNotice = 'SplitTun 已自动锁定，请重新输入密码。';
     }
@@ -122,7 +131,8 @@
         // A live session check does not need the public auth-status endpoint;
         // only the login screen needs to know whether a password exists yet.
         try {
-          vaultInitialized = (await getAuthStatus()).initialized;
+          const status = await getAuthStatus();
+          vaultInitialized = status.initialized || status.has_secrets;
         } catch (statusError) {
           bootError = friendlyErrorMessage(statusError);
           phase = 'error';
@@ -157,6 +167,7 @@
     try {
       await login(password, creating);
       loggedIn = true;
+      beginNewSession();
       vaultInitialized = true;
       password = '';
       confirmPassword = '';
@@ -173,7 +184,7 @@
         if (error instanceof ApiError) {
           void getAuthStatus()
             .then((status) => {
-              vaultInitialized = status.initialized;
+              vaultInitialized = status.initialized || status.has_secrets;
             })
             .catch(() => {});
         }
@@ -193,6 +204,7 @@
     if (logoutBusy) {
       return;
     }
+    beginNewSession();
     logoutBusy = true;
     let notice: string | null = null;
     try {

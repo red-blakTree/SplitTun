@@ -1,6 +1,6 @@
 // 共享的分流规则 store：Rules 与 Apps 页面共用同一份规则全表。
 // 所有修改都遵循“先 GET 读取最新全表 → 计算新全表 → 单次 PUT 全表替换”，
-// 避免跨标签页基于过期快照写入而丢失其他标签页的更新；后端契约不变。
+// 尽量缩小基于过期快照写入的窗口；后端目前没有条件更新，跨标签页仍可能覆盖。
 import { getRules, replaceRules, type Rule } from './api';
 import { friendlyErrorMessage } from './errors';
 
@@ -20,6 +20,18 @@ export function nextPriority(list: Rule[]): number | null {
   return max > MAX_PRIORITY - 10 ? null : max + 10;
 }
 
+/** 与 daemon 的 app 规则语义一致：带 / 匹配绝对路径，否则匹配 basename。 */
+export function appRuleMatches(rule: Rule, exePath: string): boolean {
+  if (rule.match.type !== 'app') {
+    return false;
+  }
+  const pattern = rule.match.pattern;
+  if (pattern.includes('/')) {
+    return pattern === exePath;
+  }
+  return pattern === exePath.slice(exePath.lastIndexOf('/') + 1);
+}
+
 /** change 返回新规则表；返回 { error } 表示放弃本次修改（不发送 PUT）。 */
 export type RuleChange = (latest: Rule[]) => Rule[] | { error: string };
 
@@ -36,17 +48,25 @@ class RulesStore {
   loadError = $state<string | null>(null);
 
   #refreshPromise: Promise<string | null> | null = null;
+  #revision = 0;
 
   /** 读取最新全表；返回中文错误文本，成功时为 null。并发调用共享同一次请求。 */
   async refresh(): Promise<string | null> {
+    if (this.busy) {
+      return null;
+    }
     if (this.#refreshPromise) {
       return this.#refreshPromise;
     }
+    const revision = this.#revision;
     this.loading = true;
     this.loadError = null;
     const request = (async () => {
       try {
         const response = await getRules();
+        if (this.#revision !== revision) {
+          return null;
+        }
         this.rules = sortRules(response.rules);
         this.loaded = true;
         return null;
@@ -76,6 +96,7 @@ class RulesStore {
       return { ok: false, error: '已有规则修改正在进行，请稍后重试。' };
     }
     this.busy = true;
+    this.#revision += 1;
     try {
       let latest: Rule[];
       try {

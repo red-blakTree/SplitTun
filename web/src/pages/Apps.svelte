@@ -4,7 +4,7 @@
   import ConfirmDialog from '../lib/ConfirmDialog.svelte';
   import { friendlyErrorMessage } from '../lib/errors';
   import Icon from '../lib/Icon.svelte';
-  import { nextPriority, rulesStore } from '../lib/rules.svelte';
+  import { appRuleMatches, nextPriority, rulesStore } from '../lib/rules.svelte';
 
   type AppFilter = 'all' | 'with-rule' | 'without-rule';
 
@@ -35,15 +35,16 @@
   const appRules = $derived(
     rules.filter((rule) => rule.match.type === 'app').slice().sort((a, b) => a.priority - b.priority),
   );
-  const appPatterns = $derived(new Set(appRules.map((rule) => rule.match.pattern)));
-  const withRuleCount = $derived(apps.filter((app) => appPatterns.has(app.exe_path)).length);
+  const withRuleCount = $derived(
+    apps.filter((app) => appRules.some((rule) => appRuleMatches(rule, app.exe_path))).length,
+  );
   const filteredApps = $derived.by(() => {
     const keyword = searchQuery.trim().toLowerCase();
     return apps.filter((app) => {
       if (keyword && !`${app.name} ${app.exe_path}`.toLowerCase().includes(keyword)) {
         return false;
       }
-      const hasRule = appPatterns.has(app.exe_path);
+      const hasRule = appRules.some((rule) => appRuleMatches(rule, app.exe_path));
       if (filter === 'with-rule') {
         return hasRule;
       }
@@ -60,7 +61,7 @@
     );
   }
 
-  /** app 规则按可执行文件绝对路径匹配；命令中的路径按 shell 规则加引号。 */
+  /** app 规则可匹配 basename 或绝对路径；命令中的路径按 shell 规则加引号。 */
   function launchCommand(exePath: string): string {
     const quoted = /^[A-Za-z0-9_./:@%+=,-]+$/.test(exePath)
       ? exePath
@@ -137,9 +138,7 @@
     try {
       // 写前由共享规则 store 重新读取最新全表，避免基于过期快照覆盖其他标签页的修改。
       const result = await rulesStore.mutate((latest) => {
-        if (
-          latest.some((rule) => rule.match.type === 'app' && rule.match.pattern === app.exe_path)
-        ) {
+        if (latest.some((rule) => appRuleMatches(rule, app.exe_path))) {
           return { error: `“${app.name}”已有匹配 ${app.exe_path} 的 app 规则，未重复添加。` };
         }
         const priority = nextPriority(latest);
@@ -389,7 +388,7 @@
                       </div>
                     </td>
                     <td class="col-actions">
-                      {#if appPatterns.has(app.exe_path)}
+                      {#if appRules.some((rule) => appRuleMatches(rule, app.exe_path))}
                         <span class="badge badge-success">
                           <Icon name="check" size={12} />
                           已有 app 规则

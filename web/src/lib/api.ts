@@ -49,6 +49,7 @@ export interface VaultStatus {
 
 export interface AuthStatus {
   initialized: boolean;
+  has_secrets: boolean;
 }
 
 export interface LoginResult {
@@ -169,10 +170,26 @@ interface RequestOptions {
   skipAuthHandler?: boolean;
 }
 
-let unauthorizedHandler: (() => void) | null = null;
+let sessionEpoch = 0;
+type UnauthorizedHandler = (epoch: number) => void;
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+/** 当前会话代次；登录、登出、自动锁定都会递增它，用于忽略迟到的 401。 */
+export function currentSessionEpoch(): number {
+  return sessionEpoch;
+}
+
+export function beginNewSession(): void {
+  sessionEpoch += 1;
+}
+
+/** WebSocket 等非 HTTP 通道发现会话失效时，按当前代次触发全局处理。 */
+export function reportSessionExpired(): void {
+  unauthorizedHandler?.(sessionEpoch);
+}
 
 /** 注册全局 401 回调（用于会话失效时切回 SplitTun 密码登录页）。 */
-export function setUnauthorizedHandler(handler: (() => void) | null): void {
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
   unauthorizedHandler = handler;
 }
 
@@ -203,6 +220,7 @@ async function readErrorMessage(response: Response): Promise<string> {
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const { method = 'GET', body, skipAuthHandler = false } = options;
+  const epoch = sessionEpoch;
   let response: Response;
   try {
     response = await fetch(path, {
@@ -221,7 +239,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   if (!response.ok) {
     const message = await readErrorMessage(response);
     if (response.status === 401 && !skipAuthHandler) {
-      unauthorizedHandler?.();
+      unauthorizedHandler?.(epoch);
     }
     throw new ApiError(response.status, message);
   }
@@ -256,7 +274,7 @@ export function login(password: string, create = false): Promise<LoginResult> {
 
 /** 退出当前会话：清除 splitun-web 内存中的会话与 HttpOnly cookie。 */
 export function logout(): Promise<OkResponse> {
-  return request<OkResponse>(`${API_BASE}/logout`, { method: 'POST' });
+  return request<OkResponse>(`${API_BASE}/logout`, { method: 'POST', skipAuthHandler: true });
 }
 
 export function getSystem(): Promise<SystemInfo> {
