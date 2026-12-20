@@ -6,7 +6,7 @@
 //! AES-256-GCM envelope. The derived key is produced by the Web process and
 //! passed per operation; the daemon never stores it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -342,6 +342,23 @@ impl Store {
     pub fn set_profiles(&mut self, profiles: Vec<Profile>, key: &str) -> Result<(), String> {
         self.migrate_legacy(key)?;
         let mut secrets = self.decrypt_secrets(key)?;
+        let keep: BTreeSet<&str> = profiles
+            .iter()
+            .filter(|profile| profile.remember_password)
+            .map(|profile| profile.id.as_str())
+            .collect();
+        let mut removed_passwords = Vec::new();
+        secrets.passwords.retain(|profile_id, password| {
+            if keep.contains(profile_id.as_str()) {
+                true
+            } else {
+                removed_passwords.push(std::mem::take(password));
+                false
+            }
+        });
+        for mut password in removed_passwords {
+            password.zeroize();
+        }
         secrets.profiles = profiles
             .iter()
             .map(|profile| {
@@ -468,7 +485,9 @@ impl Store {
 
     pub fn delete_saved_password(&mut self, profile_id: &str, key: &str) -> Result<(), String> {
         let mut secrets = self.decrypt_secrets(key)?;
-        secrets.passwords.remove(profile_id);
+        if let Some(mut password) = secrets.passwords.remove(profile_id) {
+            password.zeroize();
+        }
         self.encrypt_and_save_secrets(&secrets, key)
     }
 
@@ -1079,6 +1098,60 @@ mod tests {
             let mode = fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{name}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn saved_passwords_are_pruned_when_profiles_are_removed_or_unremembered() {
+        let dir = temp_dir("prune-passwords");
+        let mut store = Store::open(&dir).unwrap();
+        let key = test_key();
+        store.set_vault_key(&key).unwrap();
+        let profile = Profile {
+            id: "p1".into(),
+            name: "work".into(),
+            server_url: "https://vpn.example.com".into(),
+            username: "alice".into(),
+            remember_password: true,
+        };
+        store.set_profiles(vec![profile], &key).unwrap();
+        store
+            .set_saved_password("p1", &SecretString::new("s3cret"), &key)
+            .unwrap();
+        assert!(store.has_saved_password("p1"));
+
+        store
+            .set_profiles(
+                vec![Profile {
+                    id: "p1".into(),
+                    name: "work".into(),
+                    server_url: "https://vpn.example.com".into(),
+                    username: "alice".into(),
+                    remember_password: false,
+                }],
+                &key,
+            )
+            .unwrap();
+        assert!(!store.has_saved_password("p1"));
+        assert!(store.saved_password("p1", &key).unwrap().is_none());
+
+        store
+            .set_profiles(
+                vec![Profile {
+                    id: "p1".into(),
+                    name: "work".into(),
+                    server_url: "https://vpn.example.com".into(),
+                    username: "alice".into(),
+                    remember_password: true,
+                }],
+                &key,
+            )
+            .unwrap();
+        store
+            .set_saved_password("p1", &SecretString::new("s3cret"), &key)
+            .unwrap();
+        store.set_profiles(Vec::new(), &key).unwrap();
+        assert!(!store.has_saved_password("p1"));
+        assert!(store.vault_info().saved_profile_ids.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

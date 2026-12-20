@@ -191,7 +191,7 @@ Web 必须能连接控制 socket（root、同 UID 或 `splitun` 组）。`splitu
 
 | 路径 | 内容 |
 |---|---|
-| `/var/lib/splitun/config.toml` | profile 元数据（id、名称、记住密码开关）与规则（`schema_version = 2`） |
+| `/var/lib/splitun/config.toml` | profile 元数据（id、名称、记住密码开关）与规则（`schema_version = 3`） |
 | `/var/lib/splitun/vault.json` | Argon2id + AES-256-GCM 加密的服务器地址、用户名、已保存密码与服务器列表（600） |
 | `/var/lib/splitun/daemon.jsonl` | daemon 持久化日志（600） |
 | `/var/lib/splitun/resolv.conf.backup`、`resolv.conf.meta` | 解析器接管备份与恢复元数据（600，持久化） |
