@@ -57,6 +57,11 @@ export interface LoginResult {
   expires_in_seconds: number;
 }
 
+export interface TouchResult {
+  ok: boolean;
+  expires_in_seconds: number;
+}
+
 export interface ServerEntry {
   host_name: string;
   host_address: string;
@@ -275,6 +280,11 @@ export function login(password: string, create = false): Promise<LoginResult> {
 /** 退出当前会话：清除 splitun-web 内存中的会话与 HttpOnly cookie。 */
 export function logout(): Promise<OkResponse> {
   return request<OkResponse>(`${API_BASE}/logout`, { method: 'POST', skipAuthHandler: true });
+}
+
+/** 记录一次用户操作，刷新服务端的会话/密码库空闲计时。 */
+export function touchSession(): Promise<TouchResult> {
+  return request<TouchResult>(`${API_BASE}/session/touch`, { method: 'POST' });
 }
 
 export function getSystem(): Promise<SystemInfo> {

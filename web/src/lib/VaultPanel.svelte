@@ -24,7 +24,7 @@
     void load();
   });
 
-  /* 会话密钥自登录起绝对 300 秒后清零，到期后整个 Web 会话失效并回到登录页。 */
+  /* 会话密钥在 5 分钟无操作后清零，到期后整个 Web 会话失效并回到登录页。 */
   const countdown = $derived(formatRemaining(vault.remaining));
   const expiring = $derived(vault.remaining !== null && vault.remaining <= 30);
 </script>
@@ -73,8 +73,8 @@
   {/if}
 
   <p class="vault-note muted small">
-    SplitTun 密码只提交给后端，不写入 localStorage / sessionStorage。密钥自登录起绝对 300 秒后清零，
-    到期后整个 Web 会话失效，需要重新输入密码；倒计时不会因操作而延长。
+    SplitTun 密码只提交给后端，不写入 localStorage / sessionStorage。密钥在 5 分钟无操作后清零，
+    页面操作会自动刷新倒计时；到期后整个 Web 会话失效，需要重新输入密码。
   </p>
 
   {#if vault.initialized}

@@ -179,8 +179,8 @@
       </li>
       <li>
         <strong>每次进入与自动锁定</strong>：每次进入 SplitTun 都需要输入 SplitTun 密码。登录成功后，
-        splitun-web 只在内存中缓存派生密钥，自登录起<strong>绝对 300 秒</strong>后清零；
-        到期后整个 Web 会话失效并回到登录页。页面上的倒计时不会因操作而延长。
+        splitun-web 只在内存中缓存派生密钥，<strong>5 分钟无操作</strong>后清零；
+        页面操作会刷新空闲计时，到期后整个 Web 会话失效并回到登录页。
       </li>
       <li>
         <strong>记住密码</strong>：profile 打开“记住密码”时，保存 profile 后会把密码提交给 daemon 加密保存。

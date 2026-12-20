@@ -15,6 +15,7 @@
     login,
     logout,
     setUnauthorizedHandler,
+    touchSession,
     type ConnectionState,
   } from './lib/api';
   import { connectionStore } from './lib/connection.svelte';
@@ -83,6 +84,54 @@
     if (phase === 'ready' && vault.locked) {
       handleUnauthorized();
     }
+  });
+
+  let lastActivityTouch = 0;
+
+  async function reportActivity(): Promise<void> {
+    if (phase !== 'ready' || vault.locked) {
+      return;
+    }
+    const now = Date.now();
+    if (now - lastActivityTouch < 30_000) {
+      return;
+    }
+    lastActivityTouch = now;
+    try {
+      const result = await touchSession();
+      if (phase === 'ready' && !vault.locked) {
+        vault.touch(result.expires_in_seconds);
+      }
+    } catch {
+      // 401 由全局处理器切回登录页；临时网络错误不延长本地倒计时。
+    }
+  }
+
+  $effect(() => {
+    if (phase !== 'ready') {
+      return;
+    }
+    lastActivityTouch = 0;
+    void reportActivity();
+    const activityEvents = [
+      'pointerdown',
+      'pointermove',
+      'keydown',
+      'input',
+      'wheel',
+      'touchstart',
+    ] as const;
+    const handler = () => {
+      void reportActivity();
+    };
+    for (const event of activityEvents) {
+      window.addEventListener(event, handler, { passive: true });
+    }
+    return () => {
+      for (const event of activityEvents) {
+        window.removeEventListener(event, handler);
+      }
+    };
   });
 
   function syncPageFromLocation() {
@@ -283,7 +332,7 @@
       <h1 class="auth-title">{vaultInitialized ? '输入 SplitTun 密码' : '设置 SplitTun 密码'}</h1>
       <p class="auth-desc">
         {vaultInitialized
-          ? 'SplitTun 每次进入都需要输入密码；解锁后绝对 5 分钟自动锁定，需要重新输入。密码同时用于加密保存服务器地址、用户名、VPN 密码与服务器列表。'
+          ? 'SplitTun 每次进入都需要输入密码；解锁后 5 分钟无操作自动锁定，页面操作会刷新倒计时。密码同时用于加密保存服务器地址、用户名、VPN 密码与服务器列表。'
           : '首次使用请设置 SplitTun 密码（至少 8 个字符）。它用于登录本机管理界面，并加密保存服务器地址、用户名、VPN 密码与服务器列表。'}
       </p>
 

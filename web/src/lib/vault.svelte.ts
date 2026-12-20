@@ -1,5 +1,5 @@
 // SplitTun 密码解锁状态。派生密钥只由 splitun-web 后端缓存，前端只保存解锁状态与
-// 绝对过期时间（用于展示 300 秒倒计时），从不接触或保存密钥本身。
+// 空闲过期时间（用于展示 300 秒倒计时），从不接触或保存密钥本身。
 import { getVault, type VaultStatus } from './api';
 
 class VaultStore {
@@ -9,7 +9,7 @@ class VaultStore {
   savedProfileIds = $state<string[]>([]);
   /** 剩余秒数；锁定后为 null。 */
   remaining = $state<number | null>(null);
-  /** 本地绝对过期时间（毫秒时间戳），仅用于倒计时展示。 */
+  /** 本地空闲截止时间（毫秒时间戳），仅用于倒计时展示。 */
   expiresAt = $state<number | null>(null);
   loaded = $state(false);
 
@@ -61,6 +61,14 @@ class VaultStore {
     }
   }
 
+  /** 用户操作经服务端确认后，刷新本地空闲倒计时。 */
+  touch(seconds: number): void {
+    if (this.locked) {
+      return;
+    }
+    this.startCountdown(seconds);
+  }
+
   /** 会话已锁定或过期时调用，校正本地状态。 */
   markLocked(): void {
     this.setLocked();
@@ -92,7 +100,7 @@ class VaultStore {
     }
     const remainingMs = this.expiresAt - Date.now();
     if (remainingMs <= 0) {
-      // 到达绝对 300 秒：前端状态立即变 locked；密钥由后端自行清零，
+      // 到达空闲截止时间：前端状态立即变 locked；密钥由后端自行清零，
       // 之后不再发起任何依赖缓存密钥的密码请求。
       this.setLocked();
       return;
