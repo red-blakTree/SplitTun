@@ -5,7 +5,7 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::{Path, PathBuf};
 
@@ -188,8 +188,11 @@ fn acquire_lock(path: &Path) -> Result<InstanceLock> {
         .write(true)
         .create(true)
         .truncate(false)
+        .mode(0o600)
         .open(path)
         .with_context(|| format!("failed to open lock file {}", path.display()))?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to restrict permissions on {}", path.display()))?;
     // SAFETY: flock operates on the live file descriptor owned by `file`.
     let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if result != 0 {
@@ -296,6 +299,16 @@ mod tests {
         let _existing = StdUnixListener::bind(&path).unwrap();
         assert!(bind_manual(&path, false).is_err());
         let _listener = bind_manual(&path, true).unwrap();
+        let _ = fs::remove_file(&path);
+    }
+    #[test]
+    fn lock_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_socket_path("lock").with_extension("lock");
+        let _lock = acquire_lock(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         let _ = fs::remove_file(&path);
     }
 }
