@@ -9,6 +9,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# Create the cgroup v2 root with full privileges because the daemon's
+# capability set omits CAP_DAC_OVERRIDE and /sys/fs/cgroup is mode 0555.
+# Ignore failures so systems without cgroup v2 can still use domain rules.
+ExecStartPre=-+/usr/bin/mkdir -p /sys/fs/cgroup/splitun
 ExecStart=/usr/libexec/splitun/splitun-daemon
 Restart=no
 User=root
