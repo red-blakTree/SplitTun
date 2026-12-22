@@ -35,7 +35,8 @@
 - `vpn`：会话状态机、认证、重连、断开清理。
 - `net`：TUN、fwmark、策略路由表、nftables set、ip rule、失败回滚。
 - `dns`：本地 DNS 拦截、解析器接管与恢复、UDP/TCP 转发，命中规则的域名解析结果写入 nft set。
-- `session`：协调隧道生命周期、规则变更、DNS 记录与 nftables 集合的声明式收敛。
+- `session`：协调隧道生命周期、规则变更、DNS 记录与 nftables 集合的声明式收敛；消费 daemon 传入的应用 cgroup 快照并维护 per-app DNS 监听器。
+- `placement`：daemon 级的应用 cgroup 归位；按 matcher 稳定命名，独立于 VPN 会话生命周期，按当前规则收敛并清理空闲旧目录。
 - `policy`：规则匹配、优先级、编译为网络规则。
 - `store`：profile 与规则持久化。
 - `api`：daemon 与 Web 之间 RPC。
@@ -50,6 +51,7 @@
 ### 5.2 按网站（域名）
 - 规则：域名使用 Rust 正则表达式，对规范化域名整串匹配并忽略大小写（如 `^example\.com$`、`^.+\.example\.com$`）；应用规则按文件名、绝对路径或 Flatpak 应用 ID 匹配。
 - 主方案：本地 DNS 拦截，命中域名由 VPN 侧 DNS 解析，真实 IP 写入 nftables set。
+- 应用规则 DNS：nftables nat output 链按 `socket cgroupv2` 把发往本地 DNS 监听的查询重定向到 per-app 监听地址（127.0.0.100 起，最多 64 个）；查询按 `priority` 与域名规则合并判定，应用规则胜出时使用其动作对应的上游且不写入全局 IP 集合与缓存。
 - 补充：按规则域名周期预解析。
 - 解析器接管：后续需适配宿主解析器管理方式（NetworkManager、dnsmasq、systemd-resolved）；接管要可恢复且能检测外部改写，恢复时不得覆盖外部新配置。M1 仅支持可控的普通 `resolv.conf`，适配作为 M5 收敛项。
 - IP 集合：按域名维护地址集合与 TTL，CNAME 目标继承原规则动作；空答案和临时失败不得清空已有映射；在用地址通过引用计数或宽限期保留，过期后回收。
@@ -60,6 +62,7 @@
 - 匹配 `/proc/<pid>/exe` 的文件名或绝对路径。
 - 支持 Flatpak：按 Flatpak 应用 ID 匹配；`splitun-launch flatpak run <app-id>` 会把应用 ID 与 `flatpak` 可执行文件一起交给 daemon，`/proc/<pid>/root/.flatpak-info` 用于扫描运行中的 Flatpak 应用。launcher 通过 `bwrap` 隐藏 systemd 用户会话，阻止 Flatpak 创建 `app-flatpak-*.scope` 把应用移出 SplitTun cgroup。
 - 实现：cgroup v2 + nftables `socket cgroupv2` 匹配，daemon 提供 launcher。
+- 生命周期解耦：daemon 级 AppPlacement 按规则 matcher 稳定命名（FNV-1a，重复 matcher 追加 priority）创建与清理 cgroup；连接前即可经 launcher 入组，断开连接与 daemon 退出不删除 cgroup，启动时按当前规则期望名清理未知空目录。
 - 限制：未通过 launcher 启动且不可迁移的进程无法匹配；子进程继承。
 
 ### 5.4 规则模型
@@ -120,7 +123,7 @@
 - 系统解析器接管与宿主 DNS 管理器冲突：M1 依赖普通 `resolv.conf`，外部改写会静默失效；恢复也可能覆盖外部新配置，需 M5 适配与冲突检测。
 - DNS 缓存语义错误：CNAME 目标重匹配、HTTPS/SVCB 地址提示、TTL 与临时失败处理不当会造成泄漏或旧 IP 残留。
 - 清理失败与信号竞争：网络/DNS 清理失败后进程内状态不重试会留下残留，错误必须上报且可在重启/重试中收敛。
-- 应用分流对不可迁移进程失效；Flatpak 应用需经 `splitun-launch flatpak run <app-id>` 启动，已运行实例不会被迁移。
+- 应用分流对不可迁移进程失效；Flatpak 应用需经 `splitun-launch flatpak run <app-id>` 启动，已运行实例不会被迁移。应用 cgroup 不随连接或 daemon 退出删除；规则 matcher 变化后旧组内的进程不会被自动迁移；每规则 per-app DNS 监听器上限为 64。
 - 内核依赖：cgroup v2、nftables、策略路由、TUN。
 - 按需启动依赖 systemd socket activation；容器内无 systemd 无法端到端验证；无 systemd 环境不支持自动拉起。
 - Web 内存缓存解锁密钥：同用户进程可读、Web 被攻破即失守；用 5 分钟空闲 TTL、到期/登出清零、禁止落盘与日志来缩小窗口。
@@ -181,8 +184,9 @@
 - service 不设开机启动、不自动重启；单实例由 systemd 保证，手动启动时用 flock 锁文件防止多实例；网络/DNS 全局状态另由 `/run/splitun/state.lock` 保护，与 `--socket` 路径无关。
 - `splitun.service` 设置 `StartLimitIntervalSec=0`：daemon 会在每个空闲请求后退出并由 socket 再次拉起，页面刷新等场景的多次快速启停不应触发 systemd 默认的启动频率限制。
 - 存活条件：VPN 会话或重连进行中、或正在处理请求；无会话且请求处理完，清理后退出。Web 只在连接/清理期间保持对 daemon 的状态事件订阅；浏览器端事件 WebSocket 可保持打开，但空闲时不会唤醒或保持 daemon 存活。
-- 每次启动先幂等清理残留 tun/nft/ip rule/DNS，再进入未连接状态；关闭 VPN 时 CANCEL 会话 → 清理网络/DNS → 清空本次密码 → 回复/推送 → 退出。连接失败同样清理后退出。
+- 每次启动先幂等清理残留 tun/nft/ip rule/DNS，并仅清理不在当前规则期望集合中的空应用 cgroup，再进入未连接状态；关闭 VPN 时 CANCEL 会话 → 清理网络/DNS → 清空本次密码 → 回复/推送 → 退出。连接失败同样清理后退出。
 - 清理失败时保留可重试状态并返回错误；关闭 DNS/监听任务后再完成退出，避免端口和状态残留。
+- 应用 cgroup 不随 VPN 关闭或 daemon 退出删除；连接前 `join_app` 可入组，连接建立后 nftables 规则覆盖已在组内的进程。规则 matcher 变化会使用新 cgroup，旧组内进程不被自动迁移。
 - 查询类请求也会触发启动，daemon 返回未连接后退出。
 - 凭据影响：daemon 退出即锁定密码库；Web 缓存的解锁密钥在 5 分钟无操作内（空闲 TTL）仍可自动解锁新启动的 daemon，过期后需重输 SplitTun 密码。已建立的 VPN 会话不因缓存失效中断。keyring/TPM 后续可选。
 - 依赖：首版要求 systemd 才能自动拉起；无 systemd 环境需手动启动 daemon（容器内无 systemd，生命周期用直接启动测试，socket activation 在宿主机验证）。

@@ -12,7 +12,7 @@ SplitTun 是面向 Linux 的 OpenConnect（AnyConnect 兼容）客户端。它�
 ## 功能特性
 
 - **域名分流**：接管 `/etc/resolv.conf` 和本机 DNS，记录规则域名的解析结果并写入 nftables 集合；默认直连，按 `priority` 升序首个命中生效。
-- **应用分流**：通过 cgroup v2 + nftables `socket cgroupv2` 匹配进程；附带非特权 launcher `splitun-launch`；支持按 Flatpak 应用 ID 匹配。
+- **应用分流**：通过 cgroup v2 + nftables `socket cgroupv2` 匹配进程；附带非特权 launcher `splitun-launch`；支持按 Flatpak 应用 ID 匹配。应用规则命中的 DNS 查询按规则优先级解析；应用可在连接 VPN 前启动并入组，cgroup 生命周期与连接解耦。
 - **Kill switch**：连接中、重连中和断线退避期间，对规则内已知 IPv4 流量及 VPN 应用 cgroup 执行丢弃，DNS 查询 fail-closed。
 - **IPv6 安全默认**：IPv6 不建立隧道；命中 VPN 规则的域名与应用的 IPv6 流量被丢弃。
 - **传输保护**：VPN 服务器及代理传输端点走 bypass；通过 `SO_MARK` 和预解析端点避免隧道自环。
@@ -150,7 +150,7 @@ Web 必须能连接控制 socket（root、同 UID 或 `splitun` 组）。`splitu
    splitun-launch flatpak run org.mozilla.firefox
    ```
 
-   **应用规则只对经 `splitun-launch` 启动并进入 cgroup 的进程生效**；直接启动或已经在运行的应用不会被迁移。Flatpak 应用使用 `flatpak` 规则按应用 ID（如 `org.mozilla.firefox`）匹配；应用选择页会为每个应用与 Flatpak 应用显示可复制的 launcher 命令。`splitun-launch` 运行 `flatpak run` 时会用 `bwrap` 在该进程的挂载命名空间中隐藏 systemd 用户会话，使 Flatpak 不创建 `app-flatpak-*.scope`、应用进程留在 SplitTun 的 cgroup 中；命中 Flatpak 规则但找不到 `bwrap` 时 launcher 会拒绝启动。
+   **应用规则只对经 `splitun-launch` 启动并进入 cgroup 的进程生效**；直接启动或已经在运行的应用不会被迁移。Flatpak 应用使用 `flatpak` 规则按应用 ID（如 `org.mozilla.firefox`）匹配；应用选择页会为每个应用与 Flatpak 应用显示可复制的 launcher 命令。`splitun-launch` 运行 `flatpak run` 时会用 `bwrap` 在该进程的挂载命名空间中隐藏 systemd 用户会话，使 Flatpak 不创建 `app-flatpak-*.scope`、应用进程留在 SplitTun 的 cgroup 中；命中 Flatpak 规则但找不到 `bwrap` 时 launcher 会拒绝启动。**无需先连接 VPN**：`splitun-launch` 在连接前、连接中同样会把进程放入按规则 matcher 稳定命名的应用 cgroup，VPN 连接后 nftables 规则自动覆盖已在组内的进程；断开连接或 daemon 退出不会删除这些 cgroup。应用规则命中的 DNS 查询经 per-app 本地监听器按同一 `priority` 与域名规则合并判定（较小的 `priority` 胜出）；应用规则胜出时答案不写入全局 DNS 缓存。
 
 ## Web 管理界面
 
@@ -189,7 +189,7 @@ Web 必须能连接控制 socket（root、同 UID 或 `splitun` 组）。`splitu
 
 Flatpak 规则示例：`{"match":{"type":"flatpak","pattern":"org.mozilla.firefox"},"action":"vpn","priority":20,"enabled":true}`。
 
-域名规则依赖本地 DNS 观察到的解析结果。CNAME 与 HTTPS/SVCB 目标继承原查询规则的动作；地址按 TTL 过期并保留 60 秒宽限期，空答案和临时失败不清空已有映射。周期预解析只能枚举可确定为字面量域名的正则规则（如 `^vpn\.example\.com$`）；一般正则规则在域名被本地 DNS 观察后生效。VPN 规则域名的 AAAA 查询返回空答案，同时将观察到的 IPv6 地址加入丢弃集合。
+域名规则依赖本地 DNS 观察到的解析结果。CNAME 与 HTTPS/SVCB 目标继承原查询规则的动作；地址按 TTL 过期并保留 60 秒宽限期，空答案和临时失败不清空已有映射。周期预解析只能枚举可确定为字面量域名的正则规则（如 `^vpn\.example\.com$`）；一般正则规则在域名被本地 DNS 观察后生效。VPN 规则域名的 AAAA 查询返回空答案，同时将观察到的 IPv6 地址加入丢弃集合。应用规则同样参与 DNS 判路：经 per-app 监听器进入的查询与域名规则按 `priority` 合并，应用规则胜出时使用其动作对应的上游，但不写入全局 IP 集合与关联缓存；VPN 传输主机名始终按直连处理。
 
 ## 数据与文件
 
@@ -266,8 +266,8 @@ docs/                        design outline 与 Web API 契约
 - 按域名分流无法覆盖 DoH/DoT/ECH、直接用 IP 连接、其他解析器或缓存得到的旧 IP；只有经本地 DNS 观察到的记录及其 HTTPS/SVCB hint 会进入集合。已缓存 AAAA/hosts 中的 IPv6 地址若从未被本地 DNS 观察到，无法加入 IPv6 丢弃集合。
 - IPv6 没有隧道路径；VPN 匹配的 IPv6（域名集合与应用 cgroup）被丢弃，VPN 规则域名的 AAAA 查询由本地 DNS 返回空答案。
 - 解析器适配覆盖普通文件、NetworkManager 写入的文件、dnsmasq 与 systemd-resolved stub 符号链接；不管理 systemd-resolved/NetworkManager 自身配置接口。接管依赖 `/etc/resolv.conf`：使用 NSS `nss-resolve` 路径的应用不受控制；宿主 dnsmasq 以 `/etc/resolv.conf` 自身为上游时可能形成转发环，需要配置 `no-resolv` 或改用 NM 注入服务器。接管期间每 2 秒复核，外部改写最多有 2 秒的发现窗口；恢复/接管在写入前后复核，但 rename 前仍有极小竞态窗口。
-- 首次连接且 daemon 尚无任何已知 IP 集合时，Kill switch 对域名流量只能做到 DNS fail-closed，对应用规则只有空 cgroup；同一会话内重连会保留集合与 cgroup。连接状态、DNS 缓存与 Kill switch 状态不跨 daemon 退出持久化。
-- 应用规则只对通过 `splitun-launch` 启动并进入 cgroup 的进程生效；Flatpak 应用需以 `splitun-launch flatpak run <app-id>` 启动（launcher 需要 `bwrap` 来阻止 Flatpak 把进程移入自己的 systemd scope），若 `flatpak run` 复用了已在运行的应用实例，旧实例不会被迁移，从桌面菜单直接启动的 Flatpak 应用也不会命中规则；`#!/usr/bin/env` 包装脚本不会追踪后续解释器；无 shebang 且非 ELF 的可执行文件按 execvp 语义经 `/bin/sh` 运行；相对 shebang 解释器按 launcher 当前工作目录解析；`socket cgroupv2` 无法关联 ICMP 等无 socket 流量。VPN 规则只对 fwmark 为 0 的出站包打标，进程自行设置其他非零 `SO_MARK` 的流量不会命中 VPN 规则（`0x54` 为 SplitTun bypass mark）。
+- 首次连接且 daemon 尚无任何已知 IP 集合时，Kill switch 对域名流量只能做到 DNS fail-closed；已通过 `splitun-launch` 进入应用 cgroup 的进程仍按应用规则丢弃。连接状态、DNS 缓存与 Kill switch 状态不跨 daemon 退出持久化；应用 cgroup 的成员关系由内核保留（cgroup 与连接生命周期解耦），同名目录在下次启动时复用。
+- 应用规则只对通过 `splitun-launch` 启动并进入 cgroup 的进程生效；Flatpak 应用需以 `splitun-launch flatpak run <app-id>` 启动（launcher 需要 `bwrap` 来阻止 Flatpak 把进程移入自己的 systemd scope），若 `flatpak run` 复用了已在运行的应用实例，旧实例不会被迁移，从桌面菜单直接启动的 Flatpak 应用也不会命中规则；`#!/usr/bin/env` 包装脚本不会追踪后续解释器；无 shebang 且非 ELF 的可执行文件按 execvp 语义经 `/bin/sh` 运行；相对 shebang 解释器按 launcher 当前工作目录解析；`socket cgroupv2` 无法关联 ICMP 等无 socket 流量。连接前启动的进程在连接后对新连接生效，已建立的长连接不会切换路径；matcher 变化会使用新的 cgroup，旧组内的进程不会被自动迁移，待其退出后清理。应用规则命中的 DNS 查询经 per-app 本地监听器按优先级与域名规则合并判定，应用规则胜出时答案不写入全局缓存；每个启用中的 app/flatpak 规则需要一个本地 DNS 监听地址（127.0.0.100 起最多 64 个），超出时规则应用失败。VPN 规则只对 fwmark 为 0 的出站包打标，进程自行设置其他非零 `SO_MARK` 的流量不会命中 VPN 规则（`0x54` 为 SplitTun bypass mark）。
 - 清理失败会后台重试直到成功；若 nft/路由/DNS 永久失败，daemon 会停留在 `disconnecting` 等待收敛，SIGTERM 也需等待清理完成。
 - 服务器证书只使用系统信任校验，不接受未知证书。认证支持账号 + 密码表单（用户名和密码可分步提交）；认证组下拉使用服务器默认选中项；含 Token/二次验证、SSO/SAML 或未知字段的表单会显式报错。控制请求和认证上下文中的密码会清零，但 libopenconnect 库内部持有的副本无法清零。
 - SplitTun 密码没有自动重置流程；遗忘后只能删除 `/var/lib/splitun/vault.json`。

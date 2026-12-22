@@ -266,6 +266,7 @@
       <strong>应用规则仅对通过 <code>splitun-launch</code> 启动的进程生效</strong>：直接启动的程序即使命中
       规则也不会被分流。普通应用使用 <code>splitun-launch &lt;exe&gt;</code>，Flatpak 应用使用
       <code>splitun-launch flatpak run &lt;app-id&gt;</code>（下方每个应用都提供可复制的完整命令）。
+      <strong>无需先连接 VPN</strong>：连接前或连接中使用均可，连接建立后自动生效；DNS 也按应用规则解析。
     </span>
   </div>
 

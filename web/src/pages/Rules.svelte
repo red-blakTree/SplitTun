@@ -593,10 +593,10 @@
               ^.+\\.example\\.com$ 匹配 example.com 的子域名（不含 example.com 本身）。
             {:else if form.matchType === 'flatpak'}
               flatpak：Flatpak 应用 ID（反向域名格式，例如 org.mozilla.firefox）；需通过
-              splitun-launch flatpak run &lt;app-id&gt; 启动才会命中。
+              splitun-launch flatpak run &lt;app-id&gt; 启动才会命中；无需先连接 VPN。
             {:else}
               app：不带斜杠匹配可执行文件名；以 / 开头按绝对路径匹配，且仅对经 splitun-launch
-              启动的进程生效。
+              启动的进程生效；无需先连接 VPN。
             {/if}
           </span>
         </label>
