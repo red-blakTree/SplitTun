@@ -147,56 +147,6 @@ fn is_cgroup2_mount(path: &Path) -> bool {
     result == 0 && stat.f_type == libc::CGROUP2_SUPER_MAGIC
 }
 
-/// Idempotently remove empty rule cgroups left by an earlier daemon run. This
-/// is skipped when cgroup v2 is not mounted; busy cgroups are left untouched.
-/// The `splitun` root itself is never removed: `splitun.service` creates it
-/// with privileges the daemon lacks, and later rule cgroups need it to exist.
-pub fn cleanup_residual() -> Result<(), String> {
-    if !is_cgroup2_mount(Path::new(CGROUP_MOUNT_POINT)) {
-        return Ok(());
-    }
-    cleanup_root(Path::new(CGROUP_ROOT))
-}
-
-fn cleanup_root(root: &Path) -> Result<(), String> {
-    let entries = match fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(format!(
-                "failed to read cgroup directory {}: {error}",
-                root.display()
-            ));
-        }
-    };
-    let mut errors = Vec::new();
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                errors.push(format!(
-                    "failed to read cgroup directory {}: {error}",
-                    root.display()
-                ));
-                continue;
-            }
-        };
-        let path = entry.path();
-        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-        if !is_dir {
-            continue;
-        }
-        if let Err(error) = remove_cgroup_dir(&path) {
-            errors.push(error);
-        }
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("; "))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -258,26 +208,6 @@ mod tests {
         fs::remove_file(&marker).unwrap();
         assert_eq!(manager.remove("g1_p10").unwrap(), RemoveOutcome::Removed);
         assert!(!root.join("g1_p10").exists());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn residual_cleanup_removes_empty_rule_cgroups_but_keeps_root() {
-        let root = temp_root("residual");
-        fs::create_dir_all(root.join("empty")).unwrap();
-        fs::create_dir_all(root.join("busy")).unwrap();
-        fs::write(root.join("busy").join("marker"), "busy").unwrap();
-        cleanup_root(&root).unwrap();
-        assert!(!root.join("empty").exists());
-        assert!(root.join("busy").exists());
-        // The root must survive cleanup because the daemon cannot recreate it
-        // under the service's restricted capabilities; ExecStartPre owns it.
-        assert!(root.exists());
-
-        fs::remove_file(root.join("busy").join("marker")).unwrap();
-        cleanup_root(&root).unwrap();
-        assert!(!root.join("busy").exists());
-        assert!(root.exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

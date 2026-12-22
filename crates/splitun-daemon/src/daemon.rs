@@ -8,6 +8,7 @@ use splitun_protocol::{
     AppInfo, ConnectionInfo, ConnectionState, DaemonState, DnsStatus, Request, Response, Rule,
     SecretString, ServerEntry, SystemInfo, validate_flatpak_id, validate_join_app,
 };
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
@@ -24,6 +25,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::api::{self, AuthContext, PeerCredentials};
 use crate::logs::LogHub;
+use crate::placement::AppPlacement;
 use crate::policy::Policy;
 use crate::store::Store;
 use crate::vpn::{VpnEngine, VpnEvent, VpnRequest, VpnSession};
@@ -120,6 +122,7 @@ struct RuleApplyJob {
     session: Arc<dyn VpnSession>,
     rules: Vec<Rule>,
     policy: Policy,
+    cgroup_dirs: BTreeMap<u32, String>,
     reply: oneshot::Sender<Response>,
 }
 
@@ -130,6 +133,7 @@ pub async fn run(
     activated: bool,
     store: Store,
     stay_alive: bool,
+    placement: AppPlacement,
 ) -> anyhow::Result<()> {
     let (command_tx, mut command_rx) = mpsc::channel::<Command>(32);
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<VpnEvent>();
@@ -139,7 +143,10 @@ pub async fn run(
         let command_tx = command_tx.clone();
         tokio::spawn(async move {
             while let Some(job) = rule_apply_rx.recv().await {
-                let result = job.session.set_rules(job.policy.clone()).await;
+                let result = job
+                    .session
+                    .set_rules(job.policy.clone(), job.cgroup_dirs)
+                    .await;
                 let _ = command_tx
                     .send(Command::RuleApplyFinished {
                         session_id: job.session_id,
@@ -154,7 +161,7 @@ pub async fn run(
         });
     }
 
-    let mut daemon = Daemon::new(engine, event_tx, store).map_err(anyhow::Error::msg)?;
+    let mut daemon = Daemon::new(engine, event_tx, store, placement).map_err(anyhow::Error::msg)?;
     daemon.rule_apply_tx = Some(rule_apply_tx);
     let state_rx = daemon.state_tx.subscribe();
     let mut open_connections = 0usize;
@@ -263,6 +270,7 @@ struct Daemon {
     rule_version: u64,
     applied_rule_version: u64,
     store: Store,
+    placement: AppPlacement,
     connection_profile: Option<String>,
     connection_server_url: Option<String>,
     connection_username: Option<String>,
@@ -282,9 +290,14 @@ impl Daemon {
         engine: Arc<dyn VpnEngine>,
         event_tx: UnboundedSender<VpnEvent>,
         store: Store,
+        placement: AppPlacement,
     ) -> Result<Self, String> {
         let rules = store.rules();
         let policy = Policy::new(&rules)?;
+        let mut placement = placement;
+        if let Err(error) = placement.sync(&policy) {
+            tracing::warn!("failed to prepare app cgroups: {error}");
+        }
         Ok(Self {
             engine,
             event_tx,
@@ -296,6 +309,7 @@ impl Daemon {
             rule_version: 0,
             applied_rule_version: 0,
             store,
+            placement,
             connection_profile: None,
             connection_server_url: None,
             connection_username: None,
@@ -550,6 +564,7 @@ impl Daemon {
             password,
             policy: self.policy.clone(),
             transport_host: server_host(&server_url),
+            cgroup_dirs: self.placement.dirs().clone(),
         };
         match self.engine.start(vpn_request, self.event_tx.clone()) {
             Ok(session) => {
@@ -640,38 +655,17 @@ impl Daemon {
             let _ = reply.send(Response::error(error));
             return;
         }
-        match self.phase {
-            ConnectionState::Idle => {
-                let _ = reply.send(Response::app_route(None));
-                return;
-            }
-            ConnectionState::Connecting => {
-                let _ = reply.send(Response::error("VPN tunnel is not ready yet"));
-                return;
-            }
-            ConnectionState::Reconnecting => {
-                let _ = reply.send(Response::error("VPN tunnel is reconnecting"));
-                return;
-            }
-            ConnectionState::Disconnecting => {
-                let _ = reply.send(Response::error("VPN session is disconnecting"));
-                return;
-            }
-            ConnectionState::Connected => {}
-        }
         if let Err(error) = peer.verify_process() {
             let _ = reply.send(Response::error(format!(
                 "failed to verify launcher process: {error}"
             )));
             return;
         }
-        let result = match self.session.as_ref() {
-            Some(session) => {
-                session
-                    .join_app(peer.credentials.pid, exe_path, flatpak_id)
-                    .await
-            }
-            None => Err("VPN session is not active".to_string()),
+        let result = match u32::try_from(peer.credentials.pid) {
+            Ok(pid) => self
+                .placement
+                .join(&self.policy, pid, &exe_path, flatpak_id.as_deref()),
+            Err(_) => Err("invalid peer pid".into()),
         };
         match result {
             Ok(action) => {
@@ -693,10 +687,19 @@ impl Daemon {
                 return;
             }
         };
+        if let Err(error) = self.placement.sync(&policy) {
+            let _ = reply.send(Response::error(format!(
+                "failed to prepare app cgroups: {error}"
+            )));
+            return;
+        }
         let session = self.session.as_ref().map(Arc::clone);
         if let Some(session) = session {
             let version = self.rule_version.wrapping_add(1);
             if let Err(error) = self.store.set_rules(rules.clone()) {
+                if let Err(sync_error) = self.placement.sync(&self.policy) {
+                    tracing::warn!("failed to restore app cgroups after save error: {sync_error}");
+                }
                 let _ = reply.send(Response::error(format!("failed to save rules: {error}")));
                 return;
             }
@@ -707,6 +710,7 @@ impl Daemon {
                     session,
                     rules,
                     policy,
+                    cgroup_dirs: self.placement.dirs().clone(),
                     reply,
                 };
                 if let Err(error) = sender.send(job) {
@@ -714,6 +718,11 @@ impl Daemon {
                     if let Err(restore_error) = self.store.set_rules(self.rules.clone()) {
                         tracing::warn!(
                             "failed to restore saved rules after queue error: {restore_error}"
+                        );
+                    }
+                    if let Err(sync_error) = self.placement.sync(&self.policy) {
+                        tracing::warn!(
+                            "failed to restore app cgroups after queue error: {sync_error}"
                         );
                     }
                     let _ = job
@@ -725,7 +734,9 @@ impl Daemon {
                 return;
             }
             self.rule_version = version;
-            let result = session.set_rules(policy.clone()).await;
+            let result = session
+                .set_rules(policy.clone(), self.placement.dirs().clone())
+                .await;
             self.handle_rule_applied(
                 self.session_generation,
                 version,
@@ -746,6 +757,9 @@ impl Daemon {
                 let _ = reply.send(Response::ok());
             }
             Err(error) => {
+                if let Err(sync_error) = self.placement.sync(&self.policy) {
+                    tracing::warn!("failed to restore app cgroups after save error: {sync_error}");
+                }
                 let _ = reply.send(Response::error(format!("failed to save rules: {error}")));
             }
         }
@@ -791,6 +805,7 @@ impl Daemon {
                         session,
                         rules: self.rules.clone(),
                         policy: self.policy.clone(),
+                        cgroup_dirs: self.placement.dirs().clone(),
                         reply: reply_tx,
                     });
                 }
@@ -814,6 +829,11 @@ impl Daemon {
                     tracing::warn!(
                         "failed to restore saved rules after apply error: {restore_error}"
                     );
+                }
+                if version == self.rule_version
+                    && let Err(sync_error) = self.placement.sync(&self.policy)
+                {
+                    tracing::warn!("failed to restore app cgroups after apply error: {sync_error}");
                 }
                 let _ = reply.send(Response::error(format!("failed to apply rules: {error}")));
             }
@@ -1514,6 +1534,8 @@ mod tests {
 
     use super::*;
 
+    use crate::cgroup::CgroupManager;
+
     struct TempSocket {
         path: PathBuf,
     }
@@ -1564,6 +1586,7 @@ mod tests {
         fn set_rules(
             &self,
             _policy: Policy,
+            _cgroup_dirs: BTreeMap<u32, String>,
         ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + '_>> {
             let reject = self.reject_rules;
             Box::pin(async move {
@@ -1573,15 +1596,6 @@ mod tests {
                     Ok(Vec::new())
                 }
             })
-        }
-
-        fn join_app(
-            &self,
-            _pid: i32,
-            _exe_path: String,
-            _flatpak_id: Option<String>,
-        ) -> Pin<Box<dyn Future<Output = Result<Option<RuleAction>, String>> + Send + '_>> {
-            Box::pin(async move { Ok(Some(RuleAction::Vpn)) })
         }
 
         fn dns_status(&self) -> Pin<Box<dyn Future<Output = DnsStatus> + Send + '_>> {
@@ -1598,10 +1612,6 @@ mod tests {
 
         fn kill_switch_armed(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
             Box::pin(async move { true })
-        }
-
-        fn pending_cleanup(&self) -> Pin<Box<dyn Future<Output = Vec<String>> + Send + '_>> {
-            Box::pin(async { Vec::new() })
         }
 
         fn shutdown(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
@@ -1745,6 +1755,7 @@ mod tests {
             reject_rules,
             shutdown_failures: 0,
         });
+        let placement = test_placement(socket.path.file_stem().unwrap().to_str().unwrap());
         tokio::spawn(run(
             listener,
             engine,
@@ -1752,6 +1763,7 @@ mod tests {
             activated,
             store,
             false,
+            placement,
         ))
     }
 
@@ -1777,6 +1789,21 @@ mod tests {
 
     fn temp_store(name: &str) -> Store {
         Store::open(temp_state_dir(name)).unwrap()
+    }
+
+    fn temp_cgroup_root(name: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "splitun-daemon-test-cgroup-{}-{name}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    fn test_placement(name: &str) -> AppPlacement {
+        AppPlacement::new(CgroupManager::with_root(temp_cgroup_root(name)))
     }
 
     async fn expect_exit(daemon: tokio::task::JoinHandle<anyhow::Result<()>>) {
@@ -2119,9 +2146,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn join_app_with_active_session_uses_session_result() {
+    async fn join_app_with_active_session_uses_app_rules() {
         let socket = TempSocket::new("join-session");
-        let daemon = spawn_daemon(&socket, true, FakeStart::Connected).await;
+        let mut store = temp_store("join-session");
+        store
+            .set_rules(vec![
+                Rule {
+                    match_rule: RuleMatch::App {
+                        pattern: "curl".into(),
+                    },
+                    action: RuleAction::Vpn,
+                    priority: 10,
+                    enabled: true,
+                },
+                Rule {
+                    match_rule: RuleMatch::Flatpak {
+                        pattern: "org.mozilla.firefox".into(),
+                    },
+                    action: RuleAction::Vpn,
+                    priority: 20,
+                    enabled: true,
+                },
+            ])
+            .unwrap();
+        let daemon =
+            spawn_daemon_with_store(&socket, true, FakeStart::Connected, false, store).await;
         let mut client = connect(&socket.path).await;
         send_line(
             &mut client,
@@ -2153,6 +2202,76 @@ mod tests {
         expect_exit(daemon).await;
     }
 
+    #[tokio::test]
+    async fn join_app_while_idle_places_process_and_daemon_exits() {
+        let socket = TempSocket::new("join-idle-rule");
+        let mut store = temp_store("join-idle-rule");
+        store
+            .set_rules(vec![Rule {
+                match_rule: RuleMatch::App {
+                    pattern: "curl".into(),
+                },
+                action: RuleAction::Vpn,
+                priority: 10,
+                enabled: true,
+            }])
+            .unwrap();
+        let daemon =
+            spawn_daemon_with_store(&socket, true, FakeStart::Connected, false, store).await;
+        let mut client = connect(&socket.path).await;
+        send_line(
+            &mut client,
+            r#"{"type":"join_app","protocol_version":1,"exe_path":"/usr/bin/curl"}"#,
+        )
+        .await;
+        assert_eq!(
+            read_response(&mut client).await,
+            Response::app_route(Some(RuleAction::Vpn))
+        );
+        drop(client);
+        expect_exit(daemon).await;
+    }
+
+    #[tokio::test]
+    async fn set_rules_while_idle_prepares_app_cgroups() {
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let root = temp_cgroup_root("idle-rule-cgroup");
+        let placement = AppPlacement::new(CgroupManager::with_root(root.clone()));
+        let mut daemon = Daemon::new(
+            Arc::new(FakeEngine {
+                mode: FakeStart::Connected,
+                reject_rules: false,
+                shutdown_failures: 0,
+            }),
+            event_tx,
+            temp_store("idle-rule-cgroup"),
+            placement,
+        )
+        .unwrap();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        daemon
+            .handle_request(
+                Ok(Request::SetRules {
+                    protocol_version: 1,
+                    rules: vec![Rule {
+                        match_rule: RuleMatch::App {
+                            pattern: "curl".into(),
+                        },
+                        action: RuleAction::Vpn,
+                        priority: 10,
+                        enabled: true,
+                    }],
+                }),
+                self_peer(),
+                reply_tx,
+            )
+            .await;
+        assert_eq!(reply_rx.await.unwrap(), Response::ok());
+        let entries: Vec<_> = std::fs::read_dir(&root).unwrap().collect();
+        assert_eq!(entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn peer_identity_check_rejects_different_uid() {
         let peer = self_peer();
@@ -2164,8 +2283,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn join_app_during_connecting_is_rejected() {
+    async fn join_app_during_connecting_is_allowed() {
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut store = temp_store("join-connecting");
+        store
+            .set_rules(vec![Rule {
+                match_rule: RuleMatch::App {
+                    pattern: "curl".into(),
+                },
+                action: RuleAction::Vpn,
+                priority: 10,
+                enabled: true,
+            }])
+            .unwrap();
         let mut daemon = Daemon::new(
             Arc::new(FakeEngine {
                 mode: FakeStart::Connecting,
@@ -2173,7 +2303,8 @@ mod tests {
                 shutdown_failures: 0,
             }),
             event_tx,
-            temp_store("join-connecting"),
+            store,
+            test_placement("join-connecting"),
         )
         .unwrap();
         let (connect_reply, _connect_rx) = oneshot::channel();
@@ -2203,12 +2334,10 @@ mod tests {
                 join_reply,
             )
             .await;
-        match join_rx.await.unwrap() {
-            Response::Error { message, .. } => {
-                assert!(message.contains("not ready"), "{message}");
-            }
-            other => panic!("expected error, got {other:?}"),
-        }
+        assert_eq!(
+            join_rx.await.unwrap(),
+            Response::app_route(Some(RuleAction::Vpn))
+        );
     }
 
     #[tokio::test]
@@ -2222,6 +2351,7 @@ mod tests {
             }),
             event_tx,
             temp_store("shutdown"),
+            test_placement("shutdown"),
         )
         .unwrap();
         let (reply_tx, _reply_rx) = oneshot::channel();
@@ -2400,6 +2530,7 @@ mod tests {
             }),
             event_tx,
             store,
+            test_placement("server-list"),
         )
         .unwrap();
         let discovered = vec![ServerEntry {
@@ -2571,6 +2702,7 @@ mod tests {
             }),
             event_tx,
             temp_store("state-snapshot"),
+            test_placement("state-snapshot"),
         )
         .unwrap();
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -2602,7 +2734,15 @@ mod tests {
             shutdown_failures: 1,
         });
         let store = temp_store("cleanup-retry");
-        let daemon = tokio::spawn(run(listener, engine, auth_context(), true, store, false));
+        let daemon = tokio::spawn(run(
+            listener,
+            engine,
+            auth_context(),
+            true,
+            store,
+            false,
+            test_placement("cleanup-retry"),
+        ));
         let mut client = connect(&socket.path).await;
         send_line(
             &mut client,
@@ -2660,6 +2800,7 @@ mod tests {
             }),
             event_tx,
             temp_store("reconnecting"),
+            test_placement("reconnecting"),
         )
         .unwrap();
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -2731,6 +2872,7 @@ mod tests {
         fn set_rules(
             &self,
             _policy: Policy,
+            _cgroup_dirs: BTreeMap<u32, String>,
         ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + '_>> {
             let gate = std::sync::Arc::clone(&self.gate);
             let reject_first = self.reject_first;
@@ -2748,15 +2890,6 @@ mod tests {
             })
         }
 
-        fn join_app(
-            &self,
-            _pid: i32,
-            _exe_path: String,
-            _flatpak_id: Option<String>,
-        ) -> Pin<Box<dyn Future<Output = Result<Option<RuleAction>, String>> + Send + '_>> {
-            Box::pin(async move { Ok(None) })
-        }
-
         fn dns_status(&self) -> Pin<Box<dyn Future<Output = DnsStatus> + Send + '_>> {
             Box::pin(async {
                 DnsStatus {
@@ -2771,10 +2904,6 @@ mod tests {
 
         fn kill_switch_armed(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
             Box::pin(async { true })
-        }
-
-        fn pending_cleanup(&self) -> Pin<Box<dyn Future<Output = Vec<String>> + Send + '_>> {
-            Box::pin(async { Vec::new() })
         }
 
         fn shutdown(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
@@ -2810,7 +2939,15 @@ mod tests {
             apply_entered: std::sync::Arc::new(AtomicU64::new(0)),
         });
         let store = temp_store("async-rules");
-        let daemon = tokio::spawn(run(listener, engine, auth_context(), true, store, false));
+        let daemon = tokio::spawn(run(
+            listener,
+            engine,
+            auth_context(),
+            true,
+            store,
+            false,
+            test_placement("async-rules"),
+        ));
         let mut client = connect(&socket.path).await;
         send_line(
             &mut client,
@@ -2863,7 +3000,15 @@ mod tests {
         });
         let dir = temp_state_dir("concurrent-rules");
         let store = Store::open(&dir).unwrap();
-        let daemon = tokio::spawn(run(listener, engine, auth_context(), true, store, false));
+        let daemon = tokio::spawn(run(
+            listener,
+            engine,
+            auth_context(),
+            true,
+            store,
+            false,
+            test_placement("concurrent-rules"),
+        ));
         let mut client = connect(&socket.path).await;
         let mut second_client = connect(&socket.path).await;
         send_line(

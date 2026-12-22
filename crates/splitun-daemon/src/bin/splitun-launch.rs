@@ -25,9 +25,11 @@ Usage: splitun-launch [--socket PATH] [--] COMMAND [ARGS...]
 
 Ask the running SplitTun daemon to classify COMMAND by its app rules, then
 replace this process with COMMAND so the process and its children inherit the
-selected cgroup. Without a running daemon or a matching app rule the command
-runs directly. With the default control socket, a missing or refused socket means no
-VPN session and the command runs directly; any other connection error (such as
+selected cgroup. Classification works before a VPN connection is established
+and while it is being set up; the cgroup starts applying once connected.
+Without a running daemon or a matching app rule the command runs directly.
+With the default control socket, a missing or refused socket means no daemon is
+available and the command runs directly; any other connection error (such as
 permission denied) fails without executing COMMAND. An explicitly given
 --socket must be available; otherwise the launcher fails without executing
 COMMAND. COMMAND is classified like execvp: shebang scripts by their first

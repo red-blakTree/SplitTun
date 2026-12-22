@@ -7,6 +7,7 @@
 //! armed and retries with exponential backoff until it is cancelled; the
 //! daemon owns the final cleanup so a failed cleanup can be retried.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -16,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use splitun_openconnect::{CancelHandle, SessionCallbacks, SessionConfig, TunnelConfig, run};
-use splitun_protocol::{DnsStatus, RuleAction, SecretString, ServerEntry};
+use splitun_protocol::{DnsStatus, SecretString, ServerEntry};
 use tokio::sync::mpsc::UnboundedSender;
 use zeroize::Zeroizing;
 
@@ -37,6 +38,8 @@ pub struct VpnRequest {
     /// Hostname of the VPN server, always resolved directly so the transport
     /// connection never depends on a VPN-rule DNS path.
     pub transport_host: Option<String>,
+    /// Daemon-level cgroup placement snapshot for the app rules in `policy`.
+    pub cgroup_dirs: BTreeMap<u32, String>,
 }
 
 #[derive(Debug)]
@@ -61,16 +64,10 @@ pub trait VpnSession: Send + Sync {
     fn set_rules(
         &self,
         policy: Policy,
+        cgroup_dirs: BTreeMap<u32, String>,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + '_>>;
-    fn join_app(
-        &self,
-        pid: i32,
-        exe_path: String,
-        flatpak_id: Option<String>,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<RuleAction>, String>> + Send + '_>>;
     fn dns_status(&self) -> Pin<Box<dyn Future<Output = DnsStatus> + Send + '_>>;
     fn kill_switch_armed(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
-    fn pending_cleanup(&self) -> Pin<Box<dyn Future<Output = Vec<String>> + Send + '_>>;
     fn shutdown(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
 }
 
@@ -106,23 +103,10 @@ impl VpnSession for OpenConnectSession {
     fn set_rules(
         &self,
         policy: Policy,
+        cgroup_dirs: BTreeMap<u32, String>,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + '_>> {
         let session = Arc::clone(&self.session);
-        Box::pin(async move { session.set_rules(policy).await })
-    }
-
-    fn join_app(
-        &self,
-        pid: i32,
-        exe_path: String,
-        flatpak_id: Option<String>,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<RuleAction>, String>> + Send + '_>> {
-        let session = Arc::clone(&self.session);
-        Box::pin(async move {
-            session
-                .join_app(pid, &exe_path, flatpak_id.as_deref())
-                .await
-        })
+        Box::pin(async move { session.set_rules(policy, cgroup_dirs).await })
     }
 
     fn dns_status(&self) -> Pin<Box<dyn Future<Output = DnsStatus> + Send + '_>> {
@@ -133,11 +117,6 @@ impl VpnSession for OpenConnectSession {
     fn kill_switch_armed(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         let session = Arc::clone(&self.session);
         Box::pin(async move { session.kill_switch_armed().await })
-    }
-
-    fn pending_cleanup(&self) -> Pin<Box<dyn Future<Output = Vec<String>> + Send + '_>> {
-        let session = Arc::clone(&self.session);
-        Box::pin(async move { session.pending_cleanup().await })
     }
 
     fn shutdown(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
@@ -161,6 +140,7 @@ impl VpnEngine for OpenConnectEngine {
             net,
             request.policy.clone(),
             request.transport_host.clone(),
+            request.cgroup_dirs.clone(),
         ));
         let worker_session = Arc::clone(&session);
 

@@ -69,6 +69,21 @@ pub enum NftMatch {
     Cgroup { path: String },
 }
 
+/// One DNAT rule that redirects DNS queries from a rule's cgroup to the
+/// listener bound for that rule's origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsRedirect {
+    pub cgroup_path: String,
+    pub target: Ipv4Addr,
+}
+
+/// Per-app DNS origin routing installed alongside the split-tunnel rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsPlan {
+    pub listen_addr: Ipv4Addr,
+    pub redirects: Vec<DnsRedirect>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NftPlan {
     pub rules: Vec<NftRule>,
@@ -84,6 +99,9 @@ pub struct NftPlan {
     /// interface's address; SNAT makes the VPN peer see the tunnel address
     /// and conntrack translates replies back to the socket.
     pub snat_source: Option<Ipv4Addr>,
+    /// Per-app DNS listeners and the cgroup-scoped DNAT rules that feed them.
+    /// `None` keeps DNS on the domain rules only.
+    pub dns: Option<DnsPlan>,
 }
 /// State installed for one tunnel session; removed when the session ends.
 #[derive(Clone)]
@@ -315,6 +333,8 @@ pub fn render_nft_ruleset(plan: &NftPlan) -> String {
     let mut rules: Vec<&NftRule> = plan.rules.iter().collect();
     rules.sort_by_key(|rule| rule.priority);
 
+    let dns = plan.dns.as_ref().filter(|dns| !dns.redirects.is_empty());
+
     let mut script = String::new();
     script.push_str(&format!("destroy table ip {NFT_TABLE}\n"));
     script.push_str(&format!("destroy table ip6 {NFT_TABLE}\n"));
@@ -343,6 +363,20 @@ pub fn render_nft_ruleset(plan: &NftPlan) -> String {
             script.push_str(&format!("        ip daddr {address} accept\n"));
         }
     }
+    if let Some(dns) = dns {
+        // Local DNS addresses must never be matched by a VPN IP-set rule so
+        // the query can reach the origin listener bound below.
+        let mut local_addrs = Vec::with_capacity(dns.redirects.len() + 1);
+        local_addrs.push(dns.listen_addr);
+        for redirect in &dns.redirects {
+            if !local_addrs.contains(&redirect.target) {
+                local_addrs.push(redirect.target);
+            }
+        }
+        for address in &local_addrs {
+            script.push_str(&format!("        ip daddr {address} accept\n"));
+        }
+    }
     for rule in &rules {
         let matcher = match &rule.matcher {
             NftMatch::Ipv4Set { name, .. } => format!("ip daddr @{name}"),
@@ -360,6 +394,19 @@ pub fn render_nft_ruleset(plan: &NftPlan) -> String {
         script.push_str(&format!(
             "        meta mark 0x{FWMARK:x} snat to {source}\n"
         ));
+        script.push_str("    }\n");
+    }
+    if let Some(dns) = dns {
+        script.push_str("    chain dns_origin {\n");
+        script.push_str("        type nat hook output priority dstnat; policy accept;\n");
+        for redirect in &dns.redirects {
+            for protocol in ["udp", "tcp"] {
+                script.push_str(&format!(
+                    "        ip daddr {} {protocol} dport 53 socket cgroupv2 level {CGROUP_LEVEL} \"{}\" dnat to {}:53\n",
+                    dns.listen_addr, redirect.cgroup_path, redirect.target
+                ));
+            }
+        }
         script.push_str("    }\n");
     }
     script.push_str("}\n");
@@ -632,6 +679,7 @@ mod tests {
             ],
             kill_switch: false,
             snat_source: None,
+            dns: None,
         };
         let script = render_nft_ruleset(&plan);
         assert!(script.starts_with("destroy table ip splitun\n"), "{script}");
@@ -725,6 +773,7 @@ mod tests {
             bypass: Vec::new(),
             kill_switch: true,
             snat_source: None,
+            dns: None,
         };
         let script = render_nft_ruleset(&plan);
         assert!(
@@ -744,5 +793,85 @@ mod tests {
             "{script}"
         );
         assert!(!script.contains("meta mark set 0x53"), "{script}");
+    }
+
+    #[test]
+    fn dns_plan_renders_origin_nat_chain_and_local_accepts() {
+        let plan = NftPlan {
+            rules: vec![NftRule {
+                priority: 10,
+                action: PolicyAction::Vpn,
+                matcher: NftMatch::Cgroup {
+                    path: "splitun/app_name_abc".into(),
+                },
+            }],
+            bypass: Vec::new(),
+            kill_switch: false,
+            snat_source: None,
+            dns: Some(DnsPlan {
+                listen_addr: Ipv4Addr::new(127, 0, 0, 53),
+                redirects: vec![DnsRedirect {
+                    cgroup_path: "splitun/app_name_abc".into(),
+                    target: Ipv4Addr::new(127, 0, 0, 100),
+                }],
+            }),
+        };
+        let script = render_nft_ruleset(&plan);
+        assert!(script.contains("    chain dns_origin {\n"), "{script}");
+        assert!(
+            script.contains("        type nat hook output priority dstnat; policy accept;\n"),
+            "{script}"
+        );
+        assert!(
+            script.contains(
+                "        ip daddr 127.0.0.53 udp dport 53 socket cgroupv2 level 2 \"splitun/app_name_abc\" dnat to 127.0.0.100:53\n"
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains(
+                "        ip daddr 127.0.0.53 tcp dport 53 socket cgroupv2 level 2 \"splitun/app_name_abc\" dnat to 127.0.0.100:53\n"
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains("        ip daddr 127.0.0.53 accept\n"),
+            "{script}"
+        );
+        assert!(
+            script.contains("        ip daddr 127.0.0.100 accept\n"),
+            "{script}"
+        );
+        let listen_accept = script
+            .find("ip daddr 127.0.0.53 accept")
+            .expect("listen accept");
+        let target_accept = script
+            .find("ip daddr 127.0.0.100 accept")
+            .expect("target accept");
+        let rule_term = script
+            .find(
+                "socket cgroupv2 level 2 \"splitun/app_name_abc\" meta mark 0 meta mark set 0x53 accept",
+            )
+            .expect("cgroup rule");
+        assert!(listen_accept < target_accept, "{script}");
+        assert!(target_accept < rule_term, "{script}");
+        let origin_chain = script.find("chain dns_origin").expect("origin chain");
+        let ipv6_table = script.find("table ip6 splitun {").expect("ipv6 table");
+        assert!(origin_chain < ipv6_table, "{script}");
+    }
+
+    #[test]
+    fn dns_plan_without_redirects_renders_no_origin_chain() {
+        let plan = NftPlan {
+            dns: Some(DnsPlan {
+                listen_addr: Ipv4Addr::new(127, 0, 0, 53),
+                redirects: Vec::new(),
+            }),
+            ..NftPlan::default()
+        };
+        let script = render_nft_ruleset(&plan);
+        assert!(!script.contains("dns_origin"), "{script}");
+        assert!(!script.contains("dnat"), "{script}");
+        assert!(!script.contains("accept\n"), "{script}");
     }
 }

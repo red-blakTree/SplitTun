@@ -652,7 +652,11 @@ fn build_response(message: &Message, response_code: ResponseCode) -> Option<Vec<
     response.to_vec().ok()
 }
 
-async fn handle_query(session: &Arc<NetworkSession>, raw: &[u8]) -> Option<Vec<u8>> {
+async fn handle_query(
+    session: &Arc<NetworkSession>,
+    raw: &[u8],
+    origin: Option<u32>,
+) -> Option<Vec<u8>> {
     let message = match Message::from_vec(raw) {
         Ok(message) => message,
         Err(_) => {
@@ -668,7 +672,7 @@ async fn handle_query(session: &Arc<NetworkSession>, raw: &[u8]) -> Option<Vec<u
     };
     let domain = question.name().to_ascii();
     let query_type = question.query_type();
-    let Some(route) = session.dns_route(&domain).await else {
+    let Some(route) = session.dns_route(&domain, origin).await else {
         return build_response(&message, ResponseCode::ServFail);
     };
     if route.action == RuleAction::Vpn && query_type == RecordType::AAAA {
@@ -805,7 +809,7 @@ fn formerr_from_raw(raw: &[u8]) -> Option<Vec<u8>> {
     Some(response)
 }
 
-pub async fn serve_udp(socket: UdpSocket, session: Arc<NetworkSession>) {
+pub async fn serve_udp(socket: UdpSocket, session: Arc<NetworkSession>, origin: Option<u32>) {
     let mut buffer = vec![0u8; 65535];
     let (response_tx, mut response_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(64);
     let limiter = Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_QUERIES));
@@ -820,7 +824,7 @@ pub async fn serve_udp(socket: UdpSocket, session: Arc<NetworkSession>) {
                     if let Ok(permit) = Arc::clone(&limiter).try_acquire_owned() {
                         tasks.spawn(async move {
                             let _permit = permit;
-                            if let Some(response) = handle_query(&session, &query).await {
+                            if let Some(response) = handle_query(&session, &query, origin).await {
                                 let _ = response_tx.send((response, peer)).await;
                             }
                         });
@@ -849,7 +853,7 @@ pub async fn serve_udp(socket: UdpSocket, session: Arc<NetworkSession>) {
     }
 }
 
-pub async fn serve_tcp(listener: TcpListener, session: Arc<NetworkSession>) {
+pub async fn serve_tcp(listener: TcpListener, session: Arc<NetworkSession>, origin: Option<u32>) {
     let limiter = Arc::new(Semaphore::new(MAX_DNS_TCP_CONNECTIONS));
     let mut tasks = JoinSet::new();
     loop {
@@ -860,7 +864,7 @@ pub async fn serve_tcp(listener: TcpListener, session: Arc<NetworkSession>) {
                     if let Ok(permit) = Arc::clone(&limiter).try_acquire_owned() {
                         tasks.spawn(async move {
                             let _permit = permit;
-                            if let Err(error) = serve_tcp_connection(stream, session).await {
+                            if let Err(error) = serve_tcp_connection(stream, session, origin).await {
                                 tracing::debug!("DNS TCP connection ended: {error}");
                             }
                         });
@@ -887,6 +891,7 @@ pub async fn serve_tcp(listener: TcpListener, session: Arc<NetworkSession>) {
 async fn serve_tcp_connection(
     mut stream: TcpStream,
     session: Arc<NetworkSession>,
+    origin: Option<u32>,
 ) -> io::Result<()> {
     loop {
         let query =
@@ -896,7 +901,7 @@ async fn serve_tcp_connection(
                 Ok(Err(error)) => return Err(error),
                 Ok(Ok(query)) => query,
             };
-        let Some(response) = handle_query(&session, &query).await else {
+        let Some(response) = handle_query(&session, &query, origin).await else {
             return Ok(());
         };
         let response_length = u16::try_from(response.len()).map_err(|_| {
@@ -1255,9 +1260,10 @@ mod tests {
             net,
             crate::policy::Policy::default(),
             None,
+            std::collections::BTreeMap::new(),
         ));
-        let udp_task = tokio::spawn(serve_udp(udp, Arc::clone(&session)));
-        let tcp_task = tokio::spawn(serve_tcp(tcp, Arc::clone(&session)));
+        let udp_task = tokio::spawn(serve_udp(udp, Arc::clone(&session), None));
+        let tcp_task = tokio::spawn(serve_tcp(tcp, Arc::clone(&session), None));
         let query = dns_query("www.example.com");
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client.connect((address, port)).await.unwrap();

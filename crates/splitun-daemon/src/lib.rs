@@ -4,6 +4,7 @@ pub mod daemon;
 pub mod dns;
 pub mod logs;
 pub mod net;
+pub mod placement;
 pub mod policy;
 pub mod resolver;
 pub mod session;

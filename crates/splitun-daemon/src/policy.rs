@@ -257,14 +257,6 @@ impl Policy {
         self.rules.iter().any(|rule| rule.action == RuleAction::Vpn)
     }
 
-    /// Whether any domain rule routes traffic into the tunnel. App rules do not
-    /// require VPN DNS servers, so callers use this for DNS-related warnings.
-    pub fn has_vpn_domain_rules(&self) -> bool {
-        self.rules.iter().any(|rule| {
-            rule.action == RuleAction::Vpn && matches!(rule.matcher, CompiledMatch::Domain(_))
-        })
-    }
-
     /// Literal domain names whose effective action is VPN, used for periodic
     /// pre-resolution. General regular expressions cannot be enumerated.
     pub fn vpn_exact_domains(&self) -> Vec<String> {
@@ -598,7 +590,6 @@ mod tests {
         let policy = Policy::new(&[app_rule("curl", RuleAction::Vpn, 10, true)]).unwrap();
         assert_eq!(policy.evaluate("curl"), RuleAction::Direct);
         assert_eq!(policy.match_app("/usr/bin/wget", None), None);
-        assert!(!policy.has_vpn_domain_rules());
         assert!(policy.has_vpn_rules());
     }
 

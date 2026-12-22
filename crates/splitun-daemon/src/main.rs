@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use anyhow::{Context, anyhow, bail};
 use splitun_daemon::api::AuthContext;
-use splitun_daemon::cgroup;
+use splitun_daemon::cgroup::CgroupManager;
 use splitun_daemon::daemon;
 use splitun_daemon::logs::{self, LogHubLayer};
 use splitun_daemon::net;
+use splitun_daemon::placement::AppPlacement;
+use splitun_daemon::policy::Policy;
 use splitun_daemon::resolver;
 use splitun_daemon::socket_activation;
 use splitun_daemon::store::{DEFAULT_STATE_DIR, Store};
@@ -84,16 +86,22 @@ async fn async_main(
         .await
         .map_err(|error| anyhow!(error))
         .context("failed to clean up residual tunnel state")?;
-    cgroup::cleanup_residual()
-        .map_err(|error| anyhow!(error))
-        .context("failed to clean up residual app cgroups")?;
 
     let store = Store::open(&state_dir)
         .map_err(|error| anyhow!(error))
         .context("failed to load daemon state")?;
+    let policy = Policy::new(&store.rules()).map_err(anyhow::Error::msg)?;
+    let keep = AppPlacement::cgroup_names(&policy);
+    AppPlacement::cleanup_residual(&keep)
+        .map_err(|error| anyhow!(error))
+        .context("failed to clean up residual app cgroups")?;
+    let placement = AppPlacement::new(CgroupManager::system());
     let auth = AuthContext::for_listener(&listener);
     let engine = Arc::new(OpenConnectEngine::new(tokio::runtime::Handle::current()));
-    daemon::run(listener, engine, auth, activated, store, stay_alive).await
+    daemon::run(
+        listener, engine, auth, activated, store, stay_alive, placement,
+    )
+    .await
 }
 
 fn init_tracing() {
