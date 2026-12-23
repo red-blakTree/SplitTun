@@ -874,4 +874,205 @@ mod tests {
         assert!(!script.contains("dnat"), "{script}");
         assert!(!script.contains("accept\n"), "{script}");
     }
+
+    fn golden_full_plan() -> NftPlan {
+        NftPlan {
+            rules: vec![
+                NftRule {
+                    priority: 30,
+                    action: PolicyAction::Vpn,
+                    matcher: NftMatch::Cgroup {
+                        path: "splitun/g1_p30".into(),
+                    },
+                },
+                NftRule {
+                    priority: 10,
+                    action: PolicyAction::Vpn,
+                    matcher: NftMatch::Ipv4Set {
+                        name: "r_10".into(),
+                        addresses: BTreeSet::from([
+                            Ipv4Addr::new(192, 0, 2, 7),
+                            Ipv4Addr::new(203, 0, 113, 10),
+                        ]),
+                    },
+                },
+                NftRule {
+                    priority: 20,
+                    action: PolicyAction::Vpn,
+                    matcher: NftMatch::Cgroup {
+                        path: "splitun/g1_p20".into(),
+                    },
+                },
+                NftRule {
+                    priority: 10,
+                    action: PolicyAction::Vpn,
+                    matcher: NftMatch::Ipv6Set {
+                        name: "r6_10".into(),
+                        addresses: BTreeSet::from(["2001:db8::7".parse().unwrap()]),
+                    },
+                },
+            ],
+            bypass: vec![
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+                IpAddr::V6("2001:db8::10".parse().unwrap()),
+            ],
+            kill_switch: false,
+            snat_source: Some(Ipv4Addr::new(10, 21, 117, 29)),
+            dns: Some(DnsPlan {
+                listen_addr: Ipv4Addr::new(127, 0, 0, 53),
+                redirects: vec![
+                    DnsRedirect {
+                        cgroup_path: "splitun/g1_p20".into(),
+                        target: Ipv4Addr::new(127, 0, 0, 100),
+                    },
+                    DnsRedirect {
+                        cgroup_path: "splitun/g1_p30".into(),
+                        target: Ipv4Addr::new(127, 0, 0, 101),
+                    },
+                ],
+            }),
+        }
+    }
+
+    fn golden_kill_switch_plan() -> NftPlan {
+        NftPlan {
+            rules: vec![
+                NftRule {
+                    priority: 30,
+                    action: PolicyAction::Direct,
+                    matcher: NftMatch::Cgroup {
+                        path: "splitun/g1_p30".into(),
+                    },
+                },
+                NftRule {
+                    priority: 10,
+                    action: PolicyAction::Vpn,
+                    matcher: NftMatch::Ipv4Set {
+                        name: "r_10".into(),
+                        addresses: BTreeSet::from([
+                            Ipv4Addr::new(192, 0, 2, 7),
+                            Ipv4Addr::new(203, 0, 113, 7),
+                        ]),
+                    },
+                },
+                NftRule {
+                    priority: 20,
+                    action: PolicyAction::Vpn,
+                    matcher: NftMatch::Cgroup {
+                        path: "splitun/g1_p20".into(),
+                    },
+                },
+                NftRule {
+                    priority: 10,
+                    action: PolicyAction::Vpn,
+                    matcher: NftMatch::Ipv6Set {
+                        name: "r6_10".into(),
+                        addresses: BTreeSet::from(["2001:db8::7".parse().unwrap()]),
+                    },
+                },
+            ],
+            bypass: vec![
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+                IpAddr::V6("2001:db8::10".parse().unwrap()),
+            ],
+            kill_switch: true,
+            snat_source: None,
+            dns: None,
+        }
+    }
+
+    fn golden_mixed_plan() -> NftPlan {
+        NftPlan {
+            rules: vec![
+                NftRule {
+                    priority: 40,
+                    action: PolicyAction::Vpn,
+                    matcher: NftMatch::Cgroup {
+                        path: "splitun/g1_p40".into(),
+                    },
+                },
+                NftRule {
+                    priority: 10,
+                    action: PolicyAction::Direct,
+                    matcher: NftMatch::Ipv4Set {
+                        name: "r_10".into(),
+                        addresses: BTreeSet::from([
+                            Ipv4Addr::new(192, 0, 2, 10),
+                            Ipv4Addr::new(203, 0, 113, 20),
+                        ]),
+                    },
+                },
+                NftRule {
+                    priority: 30,
+                    action: PolicyAction::Vpn,
+                    matcher: NftMatch::Ipv6Set {
+                        name: "r6_30".into(),
+                        addresses: BTreeSet::from(["2001:db8::30".parse().unwrap()]),
+                    },
+                },
+                NftRule {
+                    priority: 20,
+                    action: PolicyAction::Direct,
+                    matcher: NftMatch::Cgroup {
+                        path: "splitun/g1_p20".into(),
+                    },
+                },
+                NftRule {
+                    priority: 30,
+                    action: PolicyAction::Vpn,
+                    matcher: NftMatch::Ipv4Set {
+                        name: "r_30".into(),
+                        addresses: BTreeSet::new(),
+                    },
+                },
+                NftRule {
+                    priority: 10,
+                    action: PolicyAction::Direct,
+                    matcher: NftMatch::Ipv6Set {
+                        name: "r6_10".into(),
+                        addresses: BTreeSet::from(["2001:db8::10".parse().unwrap()]),
+                    },
+                },
+            ],
+            bypass: Vec::new(),
+            kill_switch: false,
+            snat_source: None,
+            dns: None,
+        }
+    }
+
+    // nftables applies the output chain in order and the rendered script is
+    // handed to `nft -f` as-is, so a moved rule, changed indentation, or a chain
+    // in a different table can change behavior or fail to load even when every
+    // individual term is still present. Substring assertions cannot catch those
+    // regressions; these golden tests compare the complete script byte-for-byte.
+    #[test]
+    fn nft_ruleset_matches_golden_full_domain_app_dns_snat_bypass_plan() {
+        let script = render_nft_ruleset(&golden_full_plan());
+        assert_eq!(
+            script,
+            include_str!("../tests/golden/nft_domain_app_dns_snat_bypass.nft"),
+            "full ruleset output changed; update the golden fixture only for an intentional output change"
+        );
+    }
+
+    #[test]
+    fn nft_ruleset_matches_golden_kill_switch_plan() {
+        let script = render_nft_ruleset(&golden_kill_switch_plan());
+        assert_eq!(
+            script,
+            include_str!("../tests/golden/nft_kill_switch.nft"),
+            "kill-switch ruleset output changed; update the golden fixture only for an intentional output change"
+        );
+    }
+
+    #[test]
+    fn nft_ruleset_matches_golden_mixed_direct_vpn_ipv6_plan() {
+        let script = render_nft_ruleset(&golden_mixed_plan());
+        assert_eq!(
+            script,
+            include_str!("../tests/golden/nft_mixed_direct_vpn_ipv6.nft"),
+            "mixed ruleset output changed; update the golden fixture only for an intentional output change"
+        );
+    }
 }

@@ -1,0 +1,35 @@
+destroy table ip splitun
+destroy table ip6 splitun
+table ip splitun {
+    set r_10 {
+        type ipv4_addr
+        elements = { 192.0.2.10, 203.0.113.20 }
+    }
+    set r_30 {
+        type ipv4_addr
+    }
+    chain output {
+        type route hook output priority mangle; policy accept;
+        ip daddr @r_10 accept
+        socket cgroupv2 level 2 "splitun/g1_p20" accept
+        ip daddr @r_30 meta mark 0 meta mark set 0x53 accept
+        socket cgroupv2 level 2 "splitun/g1_p40" meta mark 0 meta mark set 0x53 accept
+    }
+}
+table ip6 splitun {
+    set r6_10 {
+        type ipv6_addr
+        elements = { 2001:db8::10 }
+    }
+    set r6_30 {
+        type ipv6_addr
+        elements = { 2001:db8::30 }
+    }
+    chain output {
+        type route hook output priority mangle; policy accept;
+        ip6 daddr @r6_10 accept
+        socket cgroupv2 level 2 "splitun/g1_p20" accept
+        ip6 daddr @r6_30 meta mark != 0x54 drop
+        socket cgroupv2 level 2 "splitun/g1_p40" meta mark != 0x54 drop
+    }
+}

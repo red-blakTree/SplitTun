@@ -1,0 +1,42 @@
+destroy table ip splitun
+destroy table ip6 splitun
+table ip splitun {
+    set r_10 {
+        type ipv4_addr
+        elements = { 192.0.2.7, 203.0.113.10 }
+    }
+    chain output {
+        type route hook output priority mangle; policy accept;
+        ip daddr 198.51.100.10 accept
+        ip daddr 127.0.0.53 accept
+        ip daddr 127.0.0.100 accept
+        ip daddr 127.0.0.101 accept
+        ip daddr @r_10 meta mark 0 meta mark set 0x53 accept
+        socket cgroupv2 level 2 "splitun/g1_p20" meta mark 0 meta mark set 0x53 accept
+        socket cgroupv2 level 2 "splitun/g1_p30" meta mark 0 meta mark set 0x53 accept
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        meta mark 0x53 snat to 10.21.117.29
+    }
+    chain dns_origin {
+        type nat hook output priority dstnat; policy accept;
+        ip daddr 127.0.0.53 udp dport 53 socket cgroupv2 level 2 "splitun/g1_p20" dnat to 127.0.0.100:53
+        ip daddr 127.0.0.53 tcp dport 53 socket cgroupv2 level 2 "splitun/g1_p20" dnat to 127.0.0.100:53
+        ip daddr 127.0.0.53 udp dport 53 socket cgroupv2 level 2 "splitun/g1_p30" dnat to 127.0.0.101:53
+        ip daddr 127.0.0.53 tcp dport 53 socket cgroupv2 level 2 "splitun/g1_p30" dnat to 127.0.0.101:53
+    }
+}
+table ip6 splitun {
+    set r6_10 {
+        type ipv6_addr
+        elements = { 2001:db8::7 }
+    }
+    chain output {
+        type route hook output priority mangle; policy accept;
+        ip6 daddr 2001:db8::10 accept
+        ip6 daddr @r6_10 meta mark != 0x54 drop
+        socket cgroupv2 level 2 "splitun/g1_p20" meta mark != 0x54 drop
+        socket cgroupv2 level 2 "splitun/g1_p30" meta mark != 0x54 drop
+    }
+}
