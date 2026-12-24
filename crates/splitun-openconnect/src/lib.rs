@@ -943,8 +943,6 @@ unsafe fn drive(
         ffi::openconnect_set_setup_tun_handler(vpninfo, Some(setup_tun_cb));
         ffi::openconnect_set_reconnected_handler(vpninfo, Some(reconnected_cb));
         ffi::openconnect_set_protect_socket_handler(vpninfo, Some(protect_socket_cb));
-        // M0 implements an IPv4 full tunnel only.
-        ffi::openconnect_disable_ipv6(vpninfo);
     }
 
     let mut url = Vec::with_capacity(server_url.len() + 1);

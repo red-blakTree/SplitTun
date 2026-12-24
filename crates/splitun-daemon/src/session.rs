@@ -258,7 +258,8 @@ impl NetworkSession {
         let applied = self.net.apply_split_tunnel(&config).await?;
         state.applied = Some(applied);
 
-        let vpn_dns = vpn_dns_servers(&config);
+        let ipv6_available = ipv6_path_available(&state);
+        let vpn_dns = vpn_dns_servers(&config, ipv6_available);
         let server_ip = server_ipv4(&config);
         if server_ip.is_none() {
             tracing::warn!(
@@ -346,7 +347,8 @@ impl NetworkSession {
         };
         state.applied = Some(applied);
 
-        let vpn_dns = vpn_dns_servers(&config);
+        let ipv6_available = ipv6_path_available(&state);
+        let vpn_dns = vpn_dns_servers(&config, ipv6_available);
         let server_ip = server_ipv4(&config);
         let policy = state.policy.clone();
         let now = Instant::now();
@@ -558,6 +560,7 @@ impl NetworkSession {
             priority: decision.priority,
             source: decision.source,
             track: decision.track,
+            ipv6_tunnel: ipv6_path_available(&state),
         })
     }
 
@@ -760,7 +763,7 @@ impl NetworkSession {
     }
 
     async fn pre_resolve_once(&self) -> Result<(), String> {
-        let (domains, servers, transport_addrs, transport_host) = {
+        let (domains, servers, transport_addrs, transport_host, ipv6_available) = {
             let state = self.inner.lock().await;
             let Some(tunnel) = state.tunnel.as_ref() else {
                 return Ok(());
@@ -773,6 +776,7 @@ impl NetworkSession {
                 tunnel.vpn_dns.clone(),
                 tunnel.transport_addrs.clone(),
                 state.transport_host.clone(),
+                ipv6_path_available(&state),
             )
         };
         if domains.is_empty() {
@@ -802,23 +806,28 @@ impl NetworkSession {
                     )
                 })
                 .collect();
-            match dns::resolve_answer(&domain, RecordType::A, &marked_servers).await {
-                Ok(answer) => {
-                    if self
-                        .record_dns_answer(
-                            &domain,
-                            RuleAction::Vpn,
-                            Some(priority),
-                            &domain,
-                            &answer,
-                        )
-                        .await
-                        .is_err()
-                    {
-                        failures += 1;
-                    }
+            for query_type in [RecordType::A, RecordType::AAAA] {
+                if query_type == RecordType::AAAA && !ipv6_available {
+                    continue;
                 }
-                Err(_) => failures += 1,
+                match dns::resolve_answer(&domain, query_type, &marked_servers).await {
+                    Ok(answer) => {
+                        if self
+                            .record_dns_answer(
+                                &domain,
+                                RuleAction::Vpn,
+                                Some(priority),
+                                &domain,
+                                &answer,
+                            )
+                            .await
+                            .is_err()
+                        {
+                            failures += 1;
+                        }
+                    }
+                    Err(_) => failures += 1,
+                }
             }
         }
         if failures == 0 {
@@ -952,13 +961,22 @@ fn server_ipv4(config: &TunnelConfig) -> Option<Ipv4Addr> {
     }
 }
 
-fn vpn_dns_servers(config: &TunnelConfig) -> Vec<IpAddr> {
+fn ipv6_path_available(state: &SessionState) -> bool {
+    state
+        .applied
+        .as_ref()
+        .and_then(AppliedTunnel::ipv6_address)
+        .is_some()
+}
+
+fn vpn_dns_servers(config: &TunnelConfig, ipv6_available: bool) -> Vec<IpAddr> {
     let mut servers = Vec::new();
     for address in &config.dns_servers {
         match address {
             IpAddr::V4(_) => servers.push(*address),
+            IpAddr::V6(_) if ipv6_available => servers.push(*address),
             IpAddr::V6(_) => {
-                tracing::warn!("ignoring IPv6 VPN DNS server: tunnel IPv6 is disabled");
+                tracing::warn!("ignoring IPv6 VPN DNS server: the tunnel has no IPv6 path");
             }
         }
     }
@@ -1136,6 +1154,83 @@ mod tests {
         assert_eq!(route.priority, priority);
         assert_eq!(route.action, action);
         assert_eq!(route.track, track);
+        assert!(!route.ipv6_tunnel);
         assert_eq!(route.upstreams, vec!["10.0.0.1".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn vpn_dns_servers_include_ipv6_only_when_tunnel_available() {
+        let config = |dns_servers: Vec<IpAddr>| TunnelConfig {
+            ipv4: None,
+            ipv6: None,
+            mtu: None,
+            server_ip: None,
+            dns_servers,
+            transport_addrs: Vec::new(),
+            server_list: Vec::new(),
+        };
+        let dual = config(vec![
+            "10.0.0.1".parse().unwrap(),
+            "2001:db8::53".parse().unwrap(),
+        ]);
+        assert_eq!(
+            vpn_dns_servers(&dual, false),
+            vec!["10.0.0.1".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            vpn_dns_servers(&dual, true),
+            vec![
+                "10.0.0.1".parse::<IpAddr>().unwrap(),
+                "2001:db8::53".parse::<IpAddr>().unwrap(),
+            ]
+        );
+        let v6_only = config(vec!["2001:db8::53".parse().unwrap()]);
+        assert!(vpn_dns_servers(&v6_only, false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dns_route_reports_ipv6_tunnel_only_when_ipv6_is_installed() {
+        let net = Net::new(tokio::runtime::Handle::current()).unwrap();
+        let session = NetworkSession::new(net, policy(RuleAction::Vpn), None, BTreeMap::new());
+        {
+            let mut state = session.inner.lock().await;
+            state.tunnel = Some(TunnelState {
+                vpn_dns: vec!["10.0.0.1".parse().unwrap()],
+                direct_dns: vec!["192.0.2.53".parse().unwrap()],
+                server_ip: None,
+                transport_addrs: Vec::new(),
+            });
+        }
+        assert!(
+            !session
+                .dns_route("www.example.com", None)
+                .await
+                .unwrap()
+                .ipv6_tunnel
+        );
+        {
+            let mut state = session.inner.lock().await;
+            state.applied = Some(AppliedTunnel::for_test(None));
+        }
+        assert!(
+            !session
+                .dns_route("www.example.com", None)
+                .await
+                .unwrap()
+                .ipv6_tunnel
+        );
+        {
+            let mut state = session.inner.lock().await;
+            state.applied = Some(AppliedTunnel::for_test(Some(
+                "2001:db8::5".parse().unwrap(),
+            )));
+        }
+        assert!(
+            session
+                .dns_route("www.example.com", None)
+                .await
+                .unwrap()
+                .ipv6_tunnel
+        );
     }
 }

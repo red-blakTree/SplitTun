@@ -48,6 +48,12 @@ pub struct DnsRoute {
     pub source: String,
     /// Whether the answer should be recorded in the split-tunnel cache.
     pub track: bool,
+    /// Whether an IPv6 tunnel path is installed for VPN-matched traffic.
+    pub ipv6_tunnel: bool,
+}
+
+fn vpn_ipv6_blocked(route: &DnsRoute) -> bool {
+    route.action == RuleAction::Vpn && !route.ipv6_tunnel
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -675,8 +681,8 @@ async fn handle_query(
     let Some(route) = session.dns_route(&domain, origin).await else {
         return build_response(&message, ResponseCode::ServFail);
     };
-    if route.action == RuleAction::Vpn && query_type == RecordType::AAAA {
-        // The tunnel is IPv4-only in M1; returning no AAAA records for
+    if vpn_ipv6_blocked(&route) && query_type == RecordType::AAAA {
+        // Without an IPv6 tunnel path, returning no AAAA records for
         // VPN-matched names prevents IPv6 traffic from bypassing the tunnel.
         // Still resolve the AAAA record through the VPN path so its addresses
         // can be added to the IPv6 drop set for clients using cached answers.
@@ -775,7 +781,7 @@ async fn handle_query(
                     }
                 }
             }
-            if route.action == RuleAction::Vpn {
+            if vpn_ipv6_blocked(&route) {
                 match sanitize_vpn_response(&response) {
                     Ok(Some(sanitized)) => Some(sanitized),
                     Ok(None) => Some(response),
@@ -1154,6 +1160,23 @@ mod tests {
             record.owner == "svc.example.com"
                 && record.address == "2001:db8::7".parse::<Ipv6Addr>().unwrap()
         }));
+    }
+
+    #[test]
+    fn vpn_ipv6_blocking_follows_tunnel_availability() {
+        let route = |action, ipv6_tunnel| DnsRoute {
+            action,
+            upstreams: Vec::new(),
+            transport_addrs: Vec::new(),
+            priority: None,
+            source: "example.com".into(),
+            track: false,
+            ipv6_tunnel,
+        };
+        assert!(vpn_ipv6_blocked(&route(RuleAction::Vpn, false)));
+        assert!(!vpn_ipv6_blocked(&route(RuleAction::Vpn, true)));
+        assert!(!vpn_ipv6_blocked(&route(RuleAction::Direct, false)));
+        assert!(!vpn_ipv6_blocked(&route(RuleAction::Direct, true)));
     }
 
     #[test]
