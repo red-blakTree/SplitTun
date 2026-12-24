@@ -460,7 +460,7 @@ impl NetworkSession {
         self: &Arc<Self>,
         policy: Policy,
         cgroup_dirs: BTreeMap<u32, String>,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<(), String> {
         let _write = self.write_lock.lock().await;
         let mut state = self.inner.lock().await;
         let now = Instant::now();
@@ -518,7 +518,7 @@ impl NetworkSession {
             state.one_shot_tasks.push(task);
         }
         drop(state);
-        Ok(Vec::new())
+        Ok(())
     }
 
     /// Whether the session currently has nftables rules installed.

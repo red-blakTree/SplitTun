@@ -65,7 +65,7 @@ pub trait VpnSession: Send + Sync {
         &self,
         policy: Policy,
         cgroup_dirs: BTreeMap<u32, String>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
     fn dns_status(&self) -> Pin<Box<dyn Future<Output = DnsStatus> + Send + '_>>;
     fn kill_switch_armed(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
     fn shutdown(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
@@ -104,7 +104,7 @@ impl VpnSession for OpenConnectSession {
         &self,
         policy: Policy,
         cgroup_dirs: BTreeMap<u32, String>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         let session = Arc::clone(&self.session);
         Box::pin(async move { session.set_rules(policy, cgroup_dirs).await })
     }

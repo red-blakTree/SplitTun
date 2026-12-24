@@ -110,7 +110,7 @@ enum Command {
         version: u64,
         rules: Vec<Rule>,
         policy: Policy,
-        result: Result<Vec<String>, String>,
+        result: Result<(), String>,
         reply: oneshot::Sender<Response>,
     },
     Shutdown,
@@ -771,11 +771,11 @@ impl Daemon {
         version: u64,
         rules: Vec<Rule>,
         policy: Policy,
-        result: Result<Vec<String>, String>,
+        result: Result<(), String>,
         reply: oneshot::Sender<Response>,
     ) {
         match result {
-            Ok(cleanup_warnings) => {
+            Ok(()) => {
                 if version >= self.applied_rule_version {
                     self.policy = policy;
                     self.rules = rules;
@@ -809,15 +809,7 @@ impl Daemon {
                         reply: reply_tx,
                     });
                 }
-                let response = if cleanup_warnings.is_empty() {
-                    Response::ok()
-                } else {
-                    Response::error(format!(
-                        "rules applied but cleanup is still pending: {}",
-                        cleanup_warnings.join("; ")
-                    ))
-                };
-                let _ = reply.send(response);
+                let _ = reply.send(Response::ok());
             }
             Err(error) => {
                 // Roll back the pre-written snapshot only while this update is
@@ -1587,13 +1579,13 @@ mod tests {
             &self,
             _policy: Policy,
             _cgroup_dirs: BTreeMap<u32, String>,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + '_>> {
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
             let reject = self.reject_rules;
             Box::pin(async move {
                 if reject {
                     Err("fake session rejected rules".into())
                 } else {
-                    Ok(Vec::new())
+                    Ok(())
                 }
             })
         }
@@ -2873,7 +2865,7 @@ mod tests {
             &self,
             _policy: Policy,
             _cgroup_dirs: BTreeMap<u32, String>,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + '_>> {
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
             let gate = std::sync::Arc::clone(&self.gate);
             let reject_first = self.reject_first;
             let apply_entered = std::sync::Arc::clone(&self.apply_entered);
@@ -2885,7 +2877,7 @@ mod tests {
                 if reject_first && apply_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                     Err("fake session rejected the first rule update".into())
                 } else {
-                    Ok(Vec::new())
+                    Ok(())
                 }
             })
         }
