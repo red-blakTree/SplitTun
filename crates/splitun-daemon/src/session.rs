@@ -9,7 +9,11 @@
 //! taken over and VPN-rule traffic is dropped (kill switch) until the tunnel
 //! is ready, and again whenever a reconnect attempt is in progress.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+mod cache;
+mod listeners;
+mod plan;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,82 +21,34 @@ use std::time::{Duration, Instant};
 use hickory_proto::rr::RecordType;
 use splitun_openconnect::TunnelConfig;
 use splitun_protocol::{DnsEntry, DnsStatus, RuleAction};
-use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
 
-use crate::cgroup;
 use crate::dns::{self, DnsAnswer, DnsRoute};
-use crate::net::{self, AppliedTunnel, DnsPlan, DnsRedirect, Net, NftMatch, NftPlan, NftRule};
-use crate::policy::{self, CompiledMatch, Policy};
+use crate::net::{self, AppliedTunnel, Net};
+use crate::policy::{self, Policy};
 use crate::resolver;
+
+use cache::{
+    ADDRESS_GRACE_PERIOD, DnsAnswerRoute, DnsCache, apply_dns_answer, desired_rule_ips,
+    desired_rule_ipv6, merged_route_decision, prune_cache, prune_expired_cache,
+};
+use listeners::{
+    OriginListener, build_origin_listeners, install_origin_listeners,
+    remove_stale_origin_listeners, stop_origin_listeners,
+};
+use plan::{
+    PlanInputs, build_kill_switch_plan, build_nft_plan, dns_plan_for, dns_plan_for_state,
+    origin_addresses,
+};
 const PRE_RESOLVE_INTERVAL: Duration = Duration::from_secs(60);
 const RESOLVER_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
 const CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(5);
-const ADDRESS_GRACE_PERIOD: Duration = Duration::from_secs(60);
-const MAX_CACHE_ENTRIES: usize = 4096;
-
-/// First loopback address used for per-app DNS listeners; each app rule's
-/// listener gets the next free address starting here.
-const APP_DNS_LISTEN_BASE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 100);
-/// Maximum number of app rules that can have a per-app DNS listener.
-const MAX_APP_DNS_LISTENERS: u8 = 64;
-
-#[derive(Clone)]
-struct AddressBinding {
-    owner: String,
-    /// Policy source domain used to revalidate bindings after rule changes.
-    source: String,
-    priority: Option<u32>,
-    action: RuleAction,
-    address: Ipv4Addr,
-    expires_at: Instant,
-}
-
-#[derive(Clone)]
-struct Ipv6Binding {
-    owner: String,
-    source: String,
-    priority: Option<u32>,
-    action: RuleAction,
-    address: Ipv6Addr,
-    expires_at: Instant,
-}
-
-#[derive(Clone)]
-struct CnameAssociation {
-    source: String,
-    priority: Option<u32>,
-    action: RuleAction,
-    expires_at: Instant,
-}
-
-#[derive(Clone, Default)]
-struct DnsCache {
-    addresses: Vec<AddressBinding>,
-    ipv6_addresses: Vec<Ipv6Binding>,
-    associations: HashMap<String, CnameAssociation>,
-}
 
 struct TunnelState {
     vpn_dns: Vec<IpAddr>,
     direct_dns: Vec<IpAddr>,
     server_ip: Option<Ipv4Addr>,
     transport_addrs: Vec<IpAddr>,
-}
-
-/// DNS listeners serving queries asked by the processes of one app rule.
-struct OriginListener {
-    address: Ipv4Addr,
-    udp_task: JoinHandle<()>,
-    tcp_task: JoinHandle<()>,
-}
-
-/// Per-app DNS listeners prepared for a policy update. `sockets` is `None`
-/// when the existing listener for the same rule priority is reused.
-struct OriginBinding {
-    priority: u32,
-    address: Ipv4Addr,
-    sockets: Option<(UdpSocket, TcpListener)>,
 }
 
 struct SessionState {
@@ -247,16 +203,16 @@ impl NetworkSession {
             .collect();
         let dns_plan = dns_plan_for(state.dns_listen_addr, &state.cgroup_dirs, &new_addresses);
         let bypass = bypass_addresses(state.tunnel.as_ref());
-        let plan = match build_nft_plan(
-            &policy,
-            &desired,
-            &desired_ipv6,
-            &state.cgroup_dirs,
-            &bypass,
-            true,
-            None,
-            dns_plan.as_ref(),
-        ) {
+        let plan = match build_nft_plan(PlanInputs {
+            policy: &policy,
+            rule_ips: &desired,
+            ipv6_rule_ips: &desired_ipv6,
+            cgroup_dirs: &state.cgroup_dirs,
+            bypass: &bypass,
+            kill_switch: true,
+            snat_source: None,
+            dns: dns_plan.as_ref(),
+        }) {
             Ok(plan) => plan,
             Err(error) => {
                 rollback_takeover(&mut state);
@@ -278,29 +234,7 @@ impl NetworkSession {
         state.dns_tasks.push(udp_task);
         let tcp_task = tokio::spawn(dns::serve_tcp(tcp, Arc::clone(self), None));
         state.dns_tasks.push(tcp_task);
-        for binding in origin_bindings {
-            let Some((udp, tcp)) = binding.sockets else {
-                continue;
-            };
-            let udp_task = tokio::spawn(dns::serve_udp(
-                udp,
-                Arc::clone(self),
-                Some(binding.priority),
-            ));
-            let tcp_task = tokio::spawn(dns::serve_tcp(
-                tcp,
-                Arc::clone(self),
-                Some(binding.priority),
-            ));
-            state.dns_origin_listeners.insert(
-                binding.priority,
-                OriginListener {
-                    address: binding.address,
-                    udp_task,
-                    tcp_task,
-                },
-            );
-        }
+        install_origin_listeners(self, &mut state.dns_origin_listeners, origin_bindings);
         let resolver_task = spawn_resolver_watch(Arc::clone(self));
         state.resolver_task = Some(resolver_task);
         let cache_task = spawn_cache_pruner(Arc::clone(self));
@@ -337,16 +271,16 @@ impl NetworkSession {
         let desired_ipv6 = desired_rule_ipv6(&state.cache, now);
         let transport_addrs = config.transport_addrs.clone();
         let dns_plan = dns_plan_for_state(&state);
-        let plan = match build_nft_plan(
-            &policy,
-            &desired,
-            &desired_ipv6,
-            &state.cgroup_dirs,
-            &bypass_for(server_ip, &transport_addrs),
-            false,
-            state.applied.as_ref().map(AppliedTunnel::address),
-            dns_plan.as_ref(),
-        ) {
+        let plan = match build_nft_plan(PlanInputs {
+            policy: &policy,
+            rule_ips: &desired,
+            ipv6_rule_ips: &desired_ipv6,
+            cgroup_dirs: &state.cgroup_dirs,
+            bypass: &bypass_for(server_ip, &transport_addrs),
+            kill_switch: false,
+            snat_source: state.applied.as_ref().map(AppliedTunnel::address),
+            dns: dns_plan.as_ref(),
+        }) {
             Ok(plan) => plan,
             Err(error) => {
                 rollback_applied_tunnel(&self.net, &mut state).await;
@@ -418,16 +352,16 @@ impl NetworkSession {
         let desired_ipv6 = desired_rule_ipv6(&state.cache, now);
         let transport_addrs = config.transport_addrs.clone();
         let dns_plan = dns_plan_for_state(&state);
-        let plan = match build_nft_plan(
-            &policy,
-            &desired,
-            &desired_ipv6,
-            &state.cgroup_dirs,
-            &bypass_for(server_ip, &transport_addrs),
-            false,
-            state.applied.as_ref().map(AppliedTunnel::address),
-            dns_plan.as_ref(),
-        ) {
+        let plan = match build_nft_plan(PlanInputs {
+            policy: &policy,
+            rule_ips: &desired,
+            ipv6_rule_ips: &desired_ipv6,
+            cgroup_dirs: &state.cgroup_dirs,
+            bypass: &bypass_for(server_ip, &transport_addrs),
+            kill_switch: false,
+            snat_source: state.applied.as_ref().map(AppliedTunnel::address),
+            dns: dns_plan.as_ref(),
+        }) {
             Ok(plan) => plan,
             Err(error) => {
                 rollback_applied_tunnel(&self.net, &mut state).await;
@@ -498,16 +432,16 @@ impl NetworkSession {
         let desired_ipv6 = desired_rule_ipv6(&state.cache, now);
         let bypass = bypass_addresses(state.tunnel.as_ref());
         let dns_plan = dns_plan_for_state(&state);
-        let plan = build_nft_plan(
-            &state.policy,
-            &desired,
-            &desired_ipv6,
-            &state.cgroup_dirs,
-            &bypass,
-            true,
-            None,
-            dns_plan.as_ref(),
-        )?;
+        let plan = build_nft_plan(PlanInputs {
+            policy: &state.policy,
+            rule_ips: &desired,
+            ipv6_rule_ips: &desired_ipv6,
+            cgroup_dirs: &state.cgroup_dirs,
+            bypass: &bypass,
+            kill_switch: true,
+            snat_source: None,
+            dns: dns_plan.as_ref(),
+        })?;
         drop(state);
         net::apply_nft(&plan).await?;
         let mut state = self.inner.lock().await;
@@ -542,59 +476,26 @@ impl NetworkSession {
                 .map(|binding| (binding.priority, binding.address))
                 .collect();
             let dns_plan = dns_plan_for(state.dns_listen_addr, &cgroup_dirs, &new_addresses);
-            let plan = build_nft_plan(
-                &policy,
-                &desired,
-                &desired_ipv6,
-                &cgroup_dirs,
-                &bypass_addresses(state.tunnel.as_ref()),
-                state.degraded,
-                state.applied.as_ref().map(AppliedTunnel::address),
-                dns_plan.as_ref(),
-            )?;
+            let bypass = bypass_addresses(state.tunnel.as_ref());
+            let plan = build_nft_plan(PlanInputs {
+                policy: &policy,
+                rule_ips: &desired,
+                ipv6_rule_ips: &desired_ipv6,
+                cgroup_dirs: &cgroup_dirs,
+                bypass: &bypass,
+                kill_switch: state.degraded,
+                snat_source: state.applied.as_ref().map(AppliedTunnel::address),
+                dns: dns_plan.as_ref(),
+            })?;
             drop(state);
             net::apply_nft(&plan).await?;
             state = self.inner.lock().await;
             state.rule_ips = desired;
             state.rule_ipv6 = desired_ipv6;
             state.nft_installed = true;
-            for binding in origin_bindings {
-                let Some((udp, tcp)) = binding.sockets else {
-                    continue;
-                };
-                let udp_task = tokio::spawn(dns::serve_udp(
-                    udp,
-                    Arc::clone(self),
-                    Some(binding.priority),
-                ));
-                let tcp_task = tokio::spawn(dns::serve_tcp(
-                    tcp,
-                    Arc::clone(self),
-                    Some(binding.priority),
-                ));
-                state.dns_origin_listeners.insert(
-                    binding.priority,
-                    OriginListener {
-                        address: binding.address,
-                        udp_task,
-                        tcp_task,
-                    },
-                );
-            }
-            let stale: Vec<u32> = state
-                .dns_origin_listeners
-                .keys()
-                .filter(|priority| !new_addresses.contains_key(priority))
-                .copied()
-                .collect();
-            for priority in stale {
-                if let Some(listener) = state.dns_origin_listeners.remove(&priority) {
-                    listener.udp_task.abort();
-                    let _ = listener.udp_task.await;
-                    listener.tcp_task.abort();
-                    let _ = listener.tcp_task.await;
-                }
-            }
+            install_origin_listeners(self, &mut state.dns_origin_listeners, origin_bindings);
+            let keep: BTreeSet<u32> = new_addresses.keys().copied().collect();
+            remove_stale_origin_listeners(&mut state.dns_origin_listeners, &keep).await;
         } else {
             state.rule_ips.clear();
             state.rule_ipv6.clear();
@@ -717,16 +618,17 @@ impl NetworkSession {
         let desired_ipv6 = desired_rule_ipv6(&cache, now);
         if desired != state.rule_ips || desired_ipv6 != state.rule_ipv6 {
             let dns_plan = dns_plan_for_state(&state);
-            let plan = build_nft_plan(
-                &state.policy,
-                &desired,
-                &desired_ipv6,
-                &state.cgroup_dirs,
-                &bypass_addresses(state.tunnel.as_ref()),
-                state.degraded,
-                state.applied.as_ref().map(AppliedTunnel::address),
-                dns_plan.as_ref(),
-            )?;
+            let bypass = bypass_addresses(state.tunnel.as_ref());
+            let plan = build_nft_plan(PlanInputs {
+                policy: &state.policy,
+                rule_ips: &desired,
+                ipv6_rule_ips: &desired_ipv6,
+                cgroup_dirs: &state.cgroup_dirs,
+                bypass: &bypass,
+                kill_switch: state.degraded,
+                snat_source: state.applied.as_ref().map(AppliedTunnel::address),
+                dns: dns_plan.as_ref(),
+            })?;
             drop(state);
             net::apply_nft(&plan).await?;
             let mut state = self.inner.lock().await;
@@ -749,13 +651,7 @@ impl NetworkSession {
             task.abort();
             let _ = task.await;
         }
-        let origin_listeners = std::mem::take(&mut state.dns_origin_listeners);
-        for listener in origin_listeners.into_values() {
-            listener.udp_task.abort();
-            let _ = listener.udp_task.await;
-            listener.tcp_task.abort();
-            let _ = listener.tcp_task.await;
-        }
+        stop_origin_listeners(std::mem::take(&mut state.dns_origin_listeners)).await;
         if let Some(task) = state.pre_resolve_task.take() {
             task.abort();
             let _ = task.await;
@@ -832,16 +728,17 @@ impl NetworkSession {
         let desired_ipv6 = desired_rule_ipv6(&cache, now);
         if desired != state.rule_ips || desired_ipv6 != state.rule_ipv6 {
             let dns_plan = dns_plan_for_state(&state);
-            let plan = build_nft_plan(
-                &state.policy,
-                &desired,
-                &desired_ipv6,
-                &state.cgroup_dirs,
-                &bypass_addresses(state.tunnel.as_ref()),
-                state.degraded,
-                state.applied.as_ref().map(AppliedTunnel::address),
-                dns_plan.as_ref(),
-            )?;
+            let bypass = bypass_addresses(state.tunnel.as_ref());
+            let plan = build_nft_plan(PlanInputs {
+                policy: &state.policy,
+                rule_ips: &desired,
+                ipv6_rule_ips: &desired_ipv6,
+                cgroup_dirs: &state.cgroup_dirs,
+                bypass: &bypass,
+                kill_switch: state.degraded,
+                snat_source: state.applied.as_ref().map(AppliedTunnel::address),
+                dns: dns_plan.as_ref(),
+            })?;
             drop(state);
             net::apply_nft(&plan).await?;
             let mut state = self.inner.lock().await;
@@ -1098,24 +995,6 @@ async fn rollback_applied_tunnel(net: &Net, state: &mut SessionState) {
     }
 }
 
-fn build_kill_switch_plan(state: &SessionState) -> Result<NftPlan, String> {
-    let now = Instant::now();
-    let desired = desired_rule_ips(&state.cache, now);
-    let desired_ipv6 = desired_rule_ipv6(&state.cache, now);
-    let bypass = bypass_addresses(state.tunnel.as_ref());
-    let dns_plan = dns_plan_for_state(state);
-    build_nft_plan(
-        &state.policy,
-        &desired,
-        &desired_ipv6,
-        &state.cgroup_dirs,
-        &bypass,
-        true,
-        None,
-        dns_plan.as_ref(),
-    )
-}
-
 fn rollback_takeover(state: &mut SessionState) {
     if state.dns_taken_over {
         match resolver::restore_system_resolv_conf() {
@@ -1132,1102 +1011,24 @@ fn rollback_takeover(state: &mut SessionState) {
     state.armed = false;
 }
 
-fn prune_cache(
-    policy: &Policy,
-    cache: &DnsCache,
-    transport_host: Option<&str>,
-    now: Instant,
-) -> DnsCache {
-    let mut result = DnsCache::default();
-    for (name, association) in &cache.associations {
-        if now < association.expires_at
-            && source_matches(
-                policy,
-                transport_host,
-                &association.source,
-                association.priority,
-                association.action,
-            )
-        {
-            result
-                .associations
-                .insert(name.clone(), association.clone());
-        }
-    }
-    result.addresses = cache
-        .addresses
-        .iter()
-        .filter(|binding| {
-            now <= binding.expires_at + ADDRESS_GRACE_PERIOD
-                && source_matches(
-                    policy,
-                    transport_host,
-                    &binding.source,
-                    binding.priority,
-                    binding.action,
-                )
-        })
-        .cloned()
-        .collect();
-    result.ipv6_addresses = cache
-        .ipv6_addresses
-        .iter()
-        .filter(|binding| {
-            now <= binding.expires_at + ADDRESS_GRACE_PERIOD
-                && source_matches(
-                    policy,
-                    transport_host,
-                    &binding.source,
-                    binding.priority,
-                    binding.action,
-                )
-        })
-        .cloned()
-        .collect();
-    result
-}
-
-/// Decide which rule path and source domain govern a DNS question.
-/// `(source, priority, action, track)`; transport hostnames and inherited
-/// CNAME associations are resolved before the policy is consulted.
-fn route_decision(
-    policy: &Policy,
-    cache: &DnsCache,
-    transport_host: Option<&str>,
-    domain: &str,
-    now: Instant,
-) -> Option<(String, Option<u32>, RuleAction, bool)> {
-    let normalized = policy::normalize_domain(domain)?;
-    if transport_host.is_some_and(|host| host == normalized) {
-        // Recording the transport hostname's CNAME links as direct keeps
-        // alias targets on the direct path without adding any rule set.
-        return Some((normalized, None, RuleAction::Direct, true));
-    }
-    let policy_match = policy.match_domain(&normalized);
-    if let Some(association) = cache.associations.get(&normalized)
-        && now < association.expires_at
-    {
-        let inherited_vpn = association.action == RuleAction::Vpn && association.priority.is_some();
-        let transport_source = transport_host == Some(association.source.as_str());
-        if inherited_vpn || transport_source || policy_match.is_none() {
-            return Some((
-                association.source.clone(),
-                association.priority,
-                association.action,
-                true,
-            ));
-        }
-    }
-    match policy_match {
-        Some((priority, action)) => Some((normalized, Some(priority), action, true)),
-        None => Some((normalized, None, RuleAction::Direct, true)),
-    }
-}
-
-/// Like [`route_decision`], but names that are not valid hostname patterns
-/// (for example `_sip._tcp.example.com` or the root name) are still
-/// forwarded to the direct resolver instead of failing the whole query.
-fn route_decision_or_direct(
-    policy: &Policy,
-    cache: &DnsCache,
-    transport_host: Option<&str>,
-    domain: &str,
-    now: Instant,
-) -> (String, Option<u32>, RuleAction, bool) {
-    route_decision(policy, cache, transport_host, domain, now).unwrap_or_else(|| {
-        (
-            domain.trim_end_matches('.').to_ascii_lowercase(),
-            None,
-            RuleAction::Direct,
-            false,
-        )
-    })
-}
-
-/// Effective DNS decision for a query, taking the app rule that issued it into
-/// account when the query arrived on a per-app listener.
-struct OriginDecision {
-    source: String,
-    priority: Option<u32>,
-    action: RuleAction,
-    track: bool,
-}
-
-/// Merge the domain-rule decision with the app rule identified by `origin`.
-/// Domain rules with a lower priority number win over the app rule, matching
-/// the nftables output chain order; otherwise the app rule decides the path.
-/// Decisions taken from an app rule are not tracked in the IP-set cache because
-/// app rules are matched by cgroup, not by resolved addresses.
-fn merged_route_decision(
-    policy: &Policy,
-    cache: &DnsCache,
-    transport_host: Option<&str>,
-    domain: &str,
-    origin: Option<u32>,
-    now: Instant,
-) -> OriginDecision {
-    let Some(normalized) = policy::normalize_domain(domain) else {
-        return OriginDecision {
-            source: domain.trim_end_matches('.').to_ascii_lowercase(),
-            priority: None,
-            action: RuleAction::Direct,
-            track: false,
-        };
-    };
-    if transport_host == Some(normalized.as_str()) {
-        return OriginDecision {
-            source: normalized,
-            priority: None,
-            action: RuleAction::Direct,
-            track: true,
-        };
-    }
-    let (source, priority, action, track) =
-        route_decision_or_direct(policy, cache, transport_host, domain, now);
-    let Some(app_priority) = origin else {
-        return OriginDecision {
-            source,
-            priority,
-            action,
-            track,
-        };
-    };
-    let Some(rule) = policy.compiled_rules().iter().find(|rule| {
-        matches!(rule.matcher, CompiledMatch::App(_)) && rule.priority == app_priority
-    }) else {
-        // The listener outlived its rule; resolve directly without tracking
-        // rather than trusting a stale app decision.
-        return OriginDecision {
-            source: normalized,
-            priority: Some(app_priority),
-            action: RuleAction::Direct,
-            track: false,
-        };
-    };
-    if priority.is_some_and(|domain_priority| domain_priority < app_priority) {
-        return OriginDecision {
-            source,
-            priority,
-            action,
-            track,
-        };
-    }
-    OriginDecision {
-        source: normalized,
-        priority: Some(app_priority),
-        action: rule.action,
-        track: false,
-    }
-}
-
-/// Routing context for one DNS answer that is being recorded in the cache.
-struct DnsAnswerRoute<'a> {
-    source: &'a str,
-    action: RuleAction,
-    priority: Option<u32>,
-    transport_host: Option<&'a str>,
-}
-
-fn apply_dns_answer(
-    cache: &mut DnsCache,
-    query: &str,
-    route: DnsAnswerRoute<'_>,
-    answer: &DnsAnswer,
-    now: Instant,
-) {
-    prune_expired_cache(cache, now);
-    let mut pending: Vec<(String, u32)> = vec![(query.to_owned(), u32::MAX)];
-    let mut visited: BTreeSet<String> = BTreeSet::new();
-    while let Some((owner, inherited_ttl)) = pending.pop() {
-        if !visited.insert(owner.clone()) {
-            continue;
-        }
-        for link in &answer.links {
-            if link.owner != owner || link.ttl == 0 {
-                continue;
-            }
-            let ttl = if inherited_ttl == u32::MAX {
-                link.ttl
-            } else {
-                inherited_ttl.min(link.ttl)
-            };
-            insert_cname_association(
-                cache,
-                &link.target,
-                CnameAssociation {
-                    source: route.source.to_owned(),
-                    priority: route.priority,
-                    action: route.action,
-                    expires_at: now + Duration::from_secs(u64::from(ttl)),
-                },
-                route.transport_host,
-                now,
-            );
-            pending.push((link.target.clone(), ttl));
-        }
-    }
-    for record in &answer.addresses {
-        if record.ttl == 0 {
-            continue;
-        }
-        let expires_at = now + Duration::from_secs(u64::from(record.ttl));
-        if let Some(existing) = cache.addresses.iter_mut().find(|binding| {
-            binding.owner == record.owner
-                && binding.source == route.source
-                && binding.priority == route.priority
-                && binding.action == route.action
-                && binding.address == record.address
-        }) {
-            existing.expires_at = expires_at;
-        } else {
-            cache.addresses.push(AddressBinding {
-                owner: record.owner.clone(),
-                source: route.source.to_owned(),
-                priority: route.priority,
-                action: route.action,
-                address: record.address,
-                expires_at,
-            });
-        }
-    }
-    for record in &answer.ipv6_addresses {
-        if record.ttl == 0 {
-            continue;
-        }
-        let expires_at = now + Duration::from_secs(u64::from(record.ttl));
-        if let Some(existing) = cache.ipv6_addresses.iter_mut().find(|binding| {
-            binding.owner == record.owner
-                && binding.source == route.source
-                && binding.priority == route.priority
-                && binding.action == route.action
-                && binding.address == record.address
-        }) {
-            existing.expires_at = expires_at;
-        } else {
-            cache.ipv6_addresses.push(Ipv6Binding {
-                owner: record.owner.clone(),
-                source: route.source.to_owned(),
-                priority: route.priority,
-                action: route.action,
-                address: record.address,
-                expires_at,
-            });
-        }
-    }
-    enforce_cache_bounds(cache);
-}
-
-/// Whether an association is stricter than the default Direct path and must
-/// not be replaced by a Direct CNAME answer from another source.
-fn association_is_protected(association: &CnameAssociation, transport_host: Option<&str>) -> bool {
-    association.action == RuleAction::Vpn
-        || transport_host.is_some_and(|host| host == association.source)
-}
-
-fn insert_cname_association(
-    cache: &mut DnsCache,
-    target: &str,
-    association: CnameAssociation,
-    transport_host: Option<&str>,
-    now: Instant,
-) {
-    if let Some(existing) = cache.associations.get(target)
-        && now < existing.expires_at
-        && association_is_protected(existing, transport_host)
-        && association.action != RuleAction::Vpn
-    {
-        // An unexpired VPN or transport host association is stricter than a
-        // Direct association; never let a direct CNAME downgrade the target.
-        return;
-    }
-    cache.associations.insert(target.to_owned(), association);
-}
-
-fn enforce_cache_bounds(cache: &mut DnsCache) {
-    while cache.addresses.len() > MAX_CACHE_ENTRIES {
-        let Some(index) = cache
-            .addresses
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, binding)| binding.expires_at)
-            .map(|(index, _)| index)
-        else {
-            break;
-        };
-        cache.addresses.remove(index);
-    }
-    while cache.ipv6_addresses.len() > MAX_CACHE_ENTRIES {
-        let Some(index) = cache
-            .ipv6_addresses
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, binding)| binding.expires_at)
-            .map(|(index, _)| index)
-        else {
-            break;
-        };
-        cache.ipv6_addresses.remove(index);
-    }
-    while cache.associations.len() > MAX_CACHE_ENTRIES {
-        let Some(key) = cache
-            .associations
-            .iter()
-            .min_by_key(|(_, association)| association.expires_at)
-            .map(|(key, _)| key.clone())
-        else {
-            break;
-        };
-        cache.associations.remove(&key);
-    }
-}
-
-fn source_matches(
-    policy: &Policy,
-    transport_host: Option<&str>,
-    source: &str,
-    priority: Option<u32>,
-    action: RuleAction,
-) -> bool {
-    if action == RuleAction::Direct
-        && priority.is_none()
-        && transport_host.is_some_and(|host| host == source)
-    {
-        // Transport hostnames bypass VPN rules by design, so their CNAME
-        // aliases stay Direct even when a rule matches the transport host.
-        return true;
-    }
-    match policy.match_domain(source) {
-        Some((current_priority, current_action)) => {
-            Some(current_priority) == priority && current_action == action
-        }
-        None => priority.is_none() && action == RuleAction::Direct,
-    }
-}
-
-fn prune_expired_cache(cache: &mut DnsCache, now: Instant) -> bool {
-    let before_associations = cache.associations.len();
-    cache
-        .associations
-        .retain(|_, association| now < association.expires_at);
-    let before_addresses = cache.addresses.len();
-    cache
-        .addresses
-        .retain(|binding| now <= binding.expires_at + ADDRESS_GRACE_PERIOD);
-    let before_ipv6 = cache.ipv6_addresses.len();
-    cache
-        .ipv6_addresses
-        .retain(|binding| now <= binding.expires_at + ADDRESS_GRACE_PERIOD);
-    before_associations != cache.associations.len()
-        || before_addresses != cache.addresses.len()
-        || before_ipv6 != cache.ipv6_addresses.len()
-}
-
-fn desired_rule_ips(cache: &DnsCache, now: Instant) -> BTreeMap<u32, BTreeSet<Ipv4Addr>> {
-    let mut sets: BTreeMap<u32, BTreeSet<Ipv4Addr>> = BTreeMap::new();
-    for binding in &cache.addresses {
-        let Some(priority) = binding.priority else {
-            continue;
-        };
-        if now > binding.expires_at + ADDRESS_GRACE_PERIOD {
-            continue;
-        }
-        sets.entry(priority).or_default().insert(binding.address);
-    }
-    sets
-}
-
-fn desired_rule_ipv6(cache: &DnsCache, now: Instant) -> BTreeMap<u32, BTreeSet<Ipv6Addr>> {
-    let mut sets: BTreeMap<u32, BTreeSet<Ipv6Addr>> = BTreeMap::new();
-    for binding in &cache.ipv6_addresses {
-        let Some(priority) = binding.priority else {
-            continue;
-        };
-        if now > binding.expires_at + ADDRESS_GRACE_PERIOD {
-            continue;
-        }
-        sets.entry(priority).or_default().insert(binding.address);
-    }
-    sets
-}
-
-// The plan is assembled from independent session state inputs; grouping them
-// into a struct solely to satisfy the lint would not simplify the function.
-#[allow(clippy::too_many_arguments)]
-fn build_nft_plan(
-    policy: &Policy,
-    rule_ips: &BTreeMap<u32, BTreeSet<Ipv4Addr>>,
-    ipv6_rule_ips: &BTreeMap<u32, BTreeSet<Ipv6Addr>>,
-    cgroup_dirs: &BTreeMap<u32, String>,
-    bypass: &[IpAddr],
-    kill_switch: bool,
-    snat_source: Option<Ipv4Addr>,
-    dns: Option<&DnsPlan>,
-) -> Result<NftPlan, String> {
-    let mut rules = Vec::with_capacity(policy.compiled_rules().len());
-    for rule in policy.compiled_rules() {
-        let matcher = match &rule.matcher {
-            CompiledMatch::Domain(_) => NftMatch::Ipv4Set {
-                name: format!("r_{}", rule.priority),
-                addresses: rule_ips.get(&rule.priority).cloned().unwrap_or_default(),
-            },
-            CompiledMatch::App(_) => {
-                let name = cgroup_dirs.get(&rule.priority).ok_or_else(|| {
-                    format!(
-                        "cgroup for app rule priority {} is not prepared",
-                        rule.priority
-                    )
-                })?;
-                NftMatch::Cgroup {
-                    path: format!("{}/{name}", cgroup::CGROUP_ROOT_NAME),
-                }
-            }
-        };
-        rules.push(NftRule {
-            priority: rule.priority,
-            action: rule.action,
-            matcher,
-        });
-        if matches!(rule.matcher, CompiledMatch::Domain(_)) {
-            rules.push(NftRule {
-                priority: rule.priority,
-                action: rule.action,
-                matcher: NftMatch::Ipv6Set {
-                    name: format!("r6_{}", rule.priority),
-                    addresses: ipv6_rule_ips
-                        .get(&rule.priority)
-                        .cloned()
-                        .unwrap_or_default(),
-                },
-            });
-        }
-    }
-    Ok(NftPlan {
-        rules,
-        bypass: bypass.to_vec(),
-        kill_switch,
-        snat_source,
-        dns: dns.cloned(),
-    })
-}
-
-/// Current per-app DNS listener addresses keyed by app rule priority.
-fn origin_addresses(state: &SessionState) -> BTreeMap<u32, Ipv4Addr> {
-    state
-        .dns_origin_listeners
-        .iter()
-        .map(|(priority, listener)| (*priority, listener.address))
-        .collect()
-}
-
-/// Build the per-app DNS plan from listener addresses and prepared cgroup
-/// directories. Rules without a listener are skipped; `None` means no redirect
-/// is needed.
-fn dns_plan_for(
-    listen_addr: Option<SocketAddr>,
-    cgroup_dirs: &BTreeMap<u32, String>,
-    addresses: &BTreeMap<u32, Ipv4Addr>,
-) -> Option<DnsPlan> {
-    let Some(SocketAddr::V4(address)) = listen_addr else {
-        return None;
-    };
-    let redirects: Vec<DnsRedirect> = cgroup_dirs
-        .iter()
-        .filter_map(|(priority, name)| {
-            addresses.get(priority).map(|target| DnsRedirect {
-                cgroup_path: format!("{}/{name}", cgroup::CGROUP_ROOT_NAME),
-                target: *target,
-            })
-        })
-        .collect();
-    if redirects.is_empty() {
-        return None;
-    }
-    Some(DnsPlan {
-        listen_addr: *address.ip(),
-        redirects,
-    })
-}
-
-fn dns_plan_for_state(state: &SessionState) -> Option<DnsPlan> {
-    let addresses = origin_addresses(state);
-    dns_plan_for(state.dns_listen_addr, &state.cgroup_dirs, &addresses)
-}
-
-/// Bind or reuse one loopback DNS listener per app rule in `policy` on `port`.
-///
-/// Existing listeners for a priority that is still present are reused without
-/// rebinding. Addresses held by any stale listener are skipped until that
-/// listener is torn down. Every bind error is treated as the candidate address
-/// being unavailable and the next loopback address is tried; the final error is
-/// reported when none of the slots can be bound.
-async fn build_origin_listeners(
-    policy: &Policy,
-    existing: &BTreeMap<u32, Ipv4Addr>,
-    port: u16,
-) -> Result<Vec<OriginBinding>, String> {
-    let priorities = policy.app_rule_priorities();
-    if priorities.len() > usize::from(MAX_APP_DNS_LISTENERS) {
-        return Err("too many app rules for per-app DNS listeners".into());
-    }
-    let base = APP_DNS_LISTEN_BASE.octets();
-    let mut next_last = base[3];
-    let max_last = base[3].saturating_add(MAX_APP_DNS_LISTENERS);
-    let mut used: BTreeSet<Ipv4Addr> = existing.values().copied().collect();
-    let mut bindings = Vec::with_capacity(priorities.len());
-    for priority in priorities {
-        if let Some(address) = existing.get(&priority) {
-            bindings.push(OriginBinding {
-                priority,
-                address: *address,
-                sockets: None,
-            });
-            continue;
-        }
-        let mut bound = None;
-        let mut last_error = None;
-        while next_last < max_last {
-            let candidate = Ipv4Addr::new(base[0], base[1], base[2], next_last);
-            next_last += 1;
-            if used.contains(&candidate) {
-                continue;
-            }
-            match dns::bind_listeners_at(candidate, port, 0).await {
-                Ok((udp, tcp, address)) => {
-                    bound = Some((address, udp, tcp));
-                    break;
-                }
-                Err(error) => last_error = Some(error),
-            }
-        }
-        match bound {
-            Some((address, udp, tcp)) => {
-                used.insert(address);
-                bindings.push(OriginBinding {
-                    priority,
-                    address,
-                    sockets: Some((udp, tcp)),
-                });
-            }
-            None => {
-                return Err(last_error
-                    .unwrap_or_else(|| "too many app rules for per-app DNS listeners".into()));
-            }
-        }
-    }
-    Ok(bindings)
-}
-
 #[cfg(test)]
 mod tests {
     use splitun_protocol::{Rule, RuleMatch};
 
+    use super::cache::route_decision_or_direct;
     use super::*;
-    use crate::dns::{AddressRecord, Ipv6Record, LinkRecord};
+    use crate::dns::DnsAnswer;
 
     fn policy(action: RuleAction) -> Policy {
-        policy_with_priority(action, 10)
-    }
-
-    fn policy_with_priority(action: RuleAction, priority: u32) -> Policy {
         Policy::new(&[Rule {
             match_rule: RuleMatch::Domain {
                 pattern: "^.+\\.example\\.com$".into(),
             },
             action,
-            priority,
+            priority: 10,
             enabled: true,
         }])
         .unwrap()
-    }
-
-    fn empty_ipv6() -> BTreeMap<u32, BTreeSet<Ipv6Addr>> {
-        BTreeMap::new()
-    }
-
-    fn a_record(owner: &str, address: Ipv4Addr, ttl: u32) -> AddressRecord {
-        AddressRecord {
-            owner: owner.into(),
-            address,
-            ttl,
-        }
-    }
-
-    fn link(owner: &str, target: &str, ttl: u32) -> LinkRecord {
-        LinkRecord {
-            owner: owner.into(),
-            target: target.into(),
-            ttl,
-        }
-    }
-
-    fn answer_with(links: Vec<LinkRecord>, addresses: Vec<AddressRecord>) -> DnsAnswer {
-        DnsAnswer {
-            links,
-            addresses,
-            ..DnsAnswer::default()
-        }
-    }
-
-    fn answer_route<'a>(
-        source: &'a str,
-        action: RuleAction,
-        priority: Option<u32>,
-    ) -> DnsAnswerRoute<'a> {
-        DnsAnswerRoute {
-            source,
-            action,
-            priority,
-            transport_host: None,
-        }
-    }
-
-    #[test]
-    fn desired_rule_ip_sets_are_grouped_by_binding_priority() {
-        let now = Instant::now();
-        let cache = DnsCache {
-            addresses: vec![
-                AddressBinding {
-                    owner: "www.example.com".into(),
-                    source: "www.example.com".into(),
-                    priority: Some(10),
-                    action: RuleAction::Vpn,
-                    address: Ipv4Addr::new(192, 0, 2, 1),
-                    expires_at: now + Duration::from_secs(60),
-                },
-                AddressBinding {
-                    owner: "default.example.com".into(),
-                    source: "default.example.com".into(),
-                    priority: None,
-                    action: RuleAction::Direct,
-                    address: Ipv4Addr::new(192, 0, 2, 2),
-                    expires_at: now + Duration::from_secs(60),
-                },
-            ],
-            ..DnsCache::default()
-        };
-        assert_eq!(
-            desired_rule_ips(&cache, now),
-            BTreeMap::from([(10, BTreeSet::from([Ipv4Addr::new(192, 0, 2, 1)]))])
-        );
-    }
-
-    #[test]
-    fn cname_targets_inherit_the_original_rule_and_path() {
-        let now = Instant::now();
-        let policy = policy(RuleAction::Vpn);
-        let mut cache = DnsCache::default();
-        apply_dns_answer(
-            &mut cache,
-            "www.example.com",
-            answer_route("www.example.com", RuleAction::Vpn, Some(10)),
-            &answer_with(
-                vec![link("www.example.com", "cdn.other.test", 60)],
-                vec![a_record("cdn.other.test", Ipv4Addr::new(192, 0, 2, 7), 30)],
-            ),
-            now,
-        );
-        assert_eq!(
-            desired_rule_ips(&cache, now),
-            BTreeMap::from([(10, BTreeSet::from([Ipv4Addr::new(192, 0, 2, 7)]))])
-        );
-        let (source, priority, action, track) =
-            route_decision(&policy, &cache, None, "cdn.other.test", now).unwrap();
-        assert_eq!(source, "www.example.com");
-        assert_eq!(priority, Some(10));
-        assert_eq!(action, RuleAction::Vpn);
-        assert!(track);
-        let later = now + Duration::from_secs(61);
-        let (_, priority, action, _) =
-            route_decision(&policy, &cache, None, "cdn.other.test", later).unwrap();
-        assert_eq!(priority, None);
-        assert_eq!(action, RuleAction::Direct);
-    }
-
-    #[test]
-    fn ttl_expiry_keeps_addresses_during_grace_then_prunes() {
-        let now = Instant::now();
-        let mut cache = DnsCache::default();
-        apply_dns_answer(
-            &mut cache,
-            "www.example.com",
-            answer_route("www.example.com", RuleAction::Vpn, Some(10)),
-            &answer_with(
-                Vec::new(),
-                vec![a_record("www.example.com", Ipv4Addr::new(192, 0, 2, 1), 10)],
-            ),
-            now,
-        );
-        let after_ttl = now + Duration::from_secs(20);
-        assert!(
-            desired_rule_ips(&cache, after_ttl)
-                .get(&10)
-                .is_some_and(|set| set.contains(&Ipv4Addr::new(192, 0, 2, 1)))
-        );
-        assert!(!prune_expired_cache(&mut cache, after_ttl));
-        let after_grace = now + Duration::from_secs(10 + 61);
-        assert!(desired_rule_ips(&cache, after_grace).is_empty());
-        assert!(prune_expired_cache(&mut cache, after_grace));
-        assert!(cache.addresses.is_empty());
-    }
-
-    #[test]
-    fn empty_answers_do_not_clear_existing_bindings() {
-        let now = Instant::now();
-        let mut cache = DnsCache::default();
-        apply_dns_answer(
-            &mut cache,
-            "www.example.com",
-            answer_route("www.example.com", RuleAction::Vpn, Some(10)),
-            &answer_with(
-                Vec::new(),
-                vec![a_record("www.example.com", Ipv4Addr::new(192, 0, 2, 1), 60)],
-            ),
-            now,
-        );
-        apply_dns_answer(
-            &mut cache,
-            "www.example.com",
-            answer_route("www.example.com", RuleAction::Vpn, Some(10)),
-            &DnsAnswer::default(),
-            now + Duration::from_secs(5),
-        );
-        assert_eq!(
-            desired_rule_ips(&cache, now + Duration::from_secs(5)),
-            BTreeMap::from([(10, BTreeSet::from([Ipv4Addr::new(192, 0, 2, 1)]))])
-        );
-    }
-
-    #[test]
-    fn https_svcb_hints_feed_the_ipv4_and_ipv6_drop_sets() {
-        let now = Instant::now();
-        let answer = DnsAnswer {
-            addresses: vec![a_record("svc.example.com", Ipv4Addr::new(192, 0, 2, 9), 60)],
-            ipv6_addresses: vec![Ipv6Record {
-                owner: "svc.example.com".into(),
-                address: "2001:db8::9".parse().unwrap(),
-                ttl: 60,
-            }],
-            links: Vec::new(),
-        };
-        let mut cache = DnsCache::default();
-        apply_dns_answer(
-            &mut cache,
-            "svc.example.com",
-            answer_route("svc.example.com", RuleAction::Vpn, Some(20)),
-            &answer,
-            now,
-        );
-        assert_eq!(
-            desired_rule_ips(&cache, now),
-            BTreeMap::from([(20, BTreeSet::from([Ipv4Addr::new(192, 0, 2, 9)]))])
-        );
-        assert_eq!(
-            desired_rule_ipv6(&cache, now),
-            BTreeMap::from([(
-                20,
-                BTreeSet::from(["2001:db8::9".parse::<Ipv6Addr>().unwrap()])
-            )])
-        );
-    }
-
-    #[test]
-    fn rule_change_prunes_bindings_and_associations_from_the_other_path() {
-        let now = Instant::now();
-        let old = policy(RuleAction::Vpn);
-        let mut cache = DnsCache::default();
-        apply_dns_answer(
-            &mut cache,
-            "www.example.com",
-            answer_route("www.example.com", RuleAction::Vpn, Some(10)),
-            &answer_with(
-                vec![link("www.example.com", "cdn.other.test", 60)],
-                vec![a_record("www.example.com", Ipv4Addr::new(192, 0, 2, 1), 60)],
-            ),
-            now,
-        );
-        let kept = prune_cache(&old, &cache, None, now);
-        assert_eq!(kept.addresses.len(), 1);
-        assert!(kept.associations.contains_key("cdn.other.test"));
-
-        let new = policy(RuleAction::Direct);
-        let pruned = prune_cache(&new, &cache, None, now);
-        assert!(pruned.addresses.is_empty());
-        assert!(pruned.associations.is_empty());
-        assert!(desired_rule_ips(&pruned, now).is_empty());
-    }
-
-    #[test]
-    fn transport_hostname_bypasses_vpn_rules() {
-        let now = Instant::now();
-        let policy = policy(RuleAction::Vpn);
-        let cache = DnsCache::default();
-        let (_, priority, action, track) = route_decision(
-            &policy,
-            &cache,
-            Some("vpn.example.com"),
-            "vpn.example.com",
-            now,
-        )
-        .unwrap();
-        assert_eq!(priority, None);
-        assert_eq!(action, RuleAction::Direct);
-        assert!(track);
-    }
-
-    #[test]
-    fn nft_plan_uses_app_rule_cgroup_and_domain_rule_set() {
-        let policy = Policy::new(&[
-            Rule {
-                match_rule: RuleMatch::Domain {
-                    pattern: "^.+\\.example\\.com$".into(),
-                },
-                action: RuleAction::Vpn,
-                priority: 20,
-                enabled: true,
-            },
-            Rule {
-                match_rule: RuleMatch::App {
-                    pattern: "curl".into(),
-                },
-                action: RuleAction::Direct,
-                priority: 10,
-                enabled: true,
-            },
-        ])
-        .unwrap();
-        let sets = BTreeMap::from([(20, BTreeSet::from([Ipv4Addr::new(192, 0, 2, 1)]))]);
-        let cgroups = BTreeMap::from([(10, "g1_p10".to_string())]);
-        let plan = build_nft_plan(
-            &policy,
-            &sets,
-            &empty_ipv6(),
-            &cgroups,
-            &[],
-            false,
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(plan.rules.len(), 3);
-        assert_eq!(plan.rules[0].priority, 10);
-        assert_eq!(
-            plan.rules[0].matcher,
-            NftMatch::Cgroup {
-                path: "splitun/g1_p10".into()
-            }
-        );
-        assert_eq!(
-            plan.rules[1].matcher,
-            NftMatch::Ipv4Set {
-                name: "r_20".into(),
-                addresses: BTreeSet::from([Ipv4Addr::new(192, 0, 2, 1)]),
-            }
-        );
-        assert_eq!(
-            plan.rules[2].matcher,
-            NftMatch::Ipv6Set {
-                name: "r6_20".into(),
-                addresses: BTreeSet::new(),
-            }
-        );
-    }
-
-    #[test]
-    fn nft_plan_carries_the_tunnel_source_for_marked_traffic() {
-        let source = Ipv4Addr::new(10, 21, 117, 29);
-        let plan = build_nft_plan(
-            &Policy::default(),
-            &BTreeMap::new(),
-            &empty_ipv6(),
-            &BTreeMap::new(),
-            &[],
-            false,
-            Some(source),
-            None,
-        )
-        .unwrap();
-        assert_eq!(plan.snat_source, Some(source));
-    }
-
-    #[test]
-    fn kill_switch_plan_is_marked_and_keeps_ipv6_drop() {
-        let policy = Policy::new(&[Rule {
-            match_rule: RuleMatch::Domain {
-                pattern: "^.+\\.example\\.com$".into(),
-            },
-            action: RuleAction::Vpn,
-            priority: 10,
-            enabled: true,
-        }])
-        .unwrap();
-        let plan = build_nft_plan(
-            &policy,
-            &BTreeMap::new(),
-            &empty_ipv6(),
-            &BTreeMap::new(),
-            &[],
-            true,
-            None,
-            None,
-        )
-        .unwrap();
-        assert!(plan.kill_switch);
-        let script = net::render_nft_ruleset(&plan);
-        assert!(
-            script.contains("ip daddr @r_10 meta mark != 0x54 drop"),
-            "{script}"
-        );
-        assert!(
-            script.contains("ip6 daddr @r6_10 meta mark != 0x54 drop"),
-            "{script}"
-        );
-    }
-
-    #[test]
-    fn nft_plan_fails_when_app_rule_has_no_cgroup() {
-        let policy = Policy::new(&[Rule {
-            match_rule: RuleMatch::App {
-                pattern: "curl".into(),
-            },
-            action: RuleAction::Vpn,
-            priority: 10,
-            enabled: true,
-        }])
-        .unwrap();
-        let error = build_nft_plan(
-            &policy,
-            &BTreeMap::new(),
-            &empty_ipv6(),
-            &BTreeMap::new(),
-            &[],
-            false,
-            None,
-            None,
-        )
-        .unwrap_err();
-        assert!(error.contains("priority 10"), "{error}");
-    }
-
-    #[test]
-    fn direct_cname_cannot_override_an_explicit_vpn_rule() {
-        let now = Instant::now();
-        let policy = policy(RuleAction::Vpn);
-        let mut cache = DnsCache::default();
-        apply_dns_answer(
-            &mut cache,
-            "evil.example",
-            answer_route("evil.example", RuleAction::Direct, None),
-            &answer_with(
-                vec![link("evil.example", "www.example.com", 60)],
-                Vec::new(),
-            ),
-            now,
-        );
-        let (_, priority, action, _) =
-            route_decision(&policy, &cache, None, "www.example.com", now).unwrap();
-        assert_eq!(priority, Some(10));
-        assert_eq!(action, RuleAction::Vpn);
-    }
-
-    #[test]
-    fn direct_cname_cannot_downgrade_an_inherited_vpn_association() {
-        let now = Instant::now();
-        let policy = policy(RuleAction::Vpn);
-        let mut cache = DnsCache::default();
-        // A VPN-rule domain establishes the CNAME target association.
-        apply_dns_answer(
-            &mut cache,
-            "www.example.com",
-            answer_route("www.example.com", RuleAction::Vpn, Some(10)),
-            &answer_with(
-                vec![link("www.example.com", "cdn.other.test", 60)],
-                Vec::new(),
-            ),
-            now,
-        );
-        // A direct answer for an attacker-controlled name must not replace it.
-        apply_dns_answer(
-            &mut cache,
-            "evil.direct",
-            answer_route("evil.direct", RuleAction::Direct, None),
-            &answer_with(vec![link("evil.direct", "cdn.other.test", 300)], Vec::new()),
-            now + Duration::from_secs(1),
-        );
-        let checked_at = now + Duration::from_secs(1);
-        let (source, priority, action, track) =
-            route_decision(&policy, &cache, None, "cdn.other.test", checked_at).unwrap();
-        assert_eq!(source, "www.example.com");
-        assert_eq!(priority, Some(10));
-        assert_eq!(action, RuleAction::Vpn);
-        assert!(track);
-        let kept = prune_cache(&policy, &cache, None, checked_at);
-        assert!(kept.associations.contains_key("cdn.other.test"));
-    }
-
-    #[test]
-    fn transport_cname_association_is_not_downgraded_or_pruned() {
-        let now = Instant::now();
-        let policy = policy(RuleAction::Vpn);
-        let transport_host = Some("vpn.example.com");
-        let mut cache = DnsCache::default();
-        apply_dns_answer(
-            &mut cache,
-            "vpn.example.com",
-            DnsAnswerRoute {
-                source: "vpn.example.com",
-                action: RuleAction::Direct,
-                priority: None,
-                transport_host,
-            },
-            &answer_with(
-                vec![link("vpn.example.com", "transport.other.test", 60)],
-                Vec::new(),
-            ),
-            now,
-        );
-        apply_dns_answer(
-            &mut cache,
-            "evil.direct",
-            DnsAnswerRoute {
-                source: "evil.direct",
-                action: RuleAction::Direct,
-                priority: None,
-                transport_host,
-            },
-            &answer_with(
-                vec![link("evil.direct", "transport.other.test", 300)],
-                Vec::new(),
-            ),
-            now + Duration::from_secs(1),
-        );
-        let checked_at = now + Duration::from_secs(1);
-        let (source, priority, action, track) = route_decision(
-            &policy,
-            &cache,
-            transport_host,
-            "transport.other.test",
-            checked_at,
-        )
-        .unwrap();
-        assert_eq!(source, "vpn.example.com");
-        assert_eq!(priority, None);
-        assert_eq!(action, RuleAction::Direct);
-        assert!(track);
-        let kept = prune_cache(&policy, &cache, transport_host, checked_at);
-        assert!(kept.associations.contains_key("transport.other.test"));
-    }
-
-    #[test]
-    fn non_hostname_dns_queries_are_forwarded_directly() {
-        let now = Instant::now();
-        let policy = policy(RuleAction::Vpn);
-        let cache = DnsCache::default();
-        let (_, priority, action, track) =
-            route_decision_or_direct(&policy, &cache, None, "_sip._tcp.example.com.", now);
-        assert_eq!(priority, None);
-        assert_eq!(action, RuleAction::Direct);
-        assert!(!track);
-        assert!(route_decision(&policy, &cache, None, "_sip._tcp.example.com", now).is_none());
     }
 
     #[tokio::test]
@@ -2299,159 +1100,6 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
     }
 
-    fn app_rule(action: RuleAction, priority: u32) -> Rule {
-        Rule {
-            match_rule: RuleMatch::App {
-                pattern: "curl".into(),
-            },
-            action,
-            priority,
-            enabled: true,
-        }
-    }
-
-    fn domain_rule(pattern: &str, action: RuleAction, priority: u32) -> Rule {
-        Rule {
-            match_rule: RuleMatch::Domain {
-                pattern: pattern.into(),
-            },
-            action,
-            priority,
-            enabled: true,
-        }
-    }
-
-    #[test]
-    fn app_vpn_without_domain_rule_routes_dns_via_vpn() {
-        let policy = Policy::new(&[app_rule(RuleAction::Vpn, 10)]).unwrap();
-        let decision = merged_route_decision(
-            &policy,
-            &DnsCache::default(),
-            None,
-            "intranet.example",
-            Some(10),
-            Instant::now(),
-        );
-        assert_eq!(decision.source, "intranet.example");
-        assert_eq!(decision.priority, Some(10));
-        assert_eq!(decision.action, RuleAction::Vpn);
-        assert!(!decision.track);
-    }
-
-    #[test]
-    fn lower_priority_domain_rule_loses_to_app_rule() {
-        let policy = Policy::new(&[
-            app_rule(RuleAction::Vpn, 10),
-            domain_rule("intranet\\.example", RuleAction::Vpn, 20),
-        ])
-        .unwrap();
-        let decision = merged_route_decision(
-            &policy,
-            &DnsCache::default(),
-            None,
-            "intranet.example",
-            Some(10),
-            Instant::now(),
-        );
-        assert_eq!(decision.source, "intranet.example");
-        assert_eq!(decision.priority, Some(10));
-        assert_eq!(decision.action, RuleAction::Vpn);
-        assert!(!decision.track);
-    }
-
-    #[test]
-    fn app_direct_overrides_matching_lower_priority_domain_vpn() {
-        let policy = Policy::new(&[
-            app_rule(RuleAction::Direct, 10),
-            domain_rule("intranet\\.example", RuleAction::Vpn, 20),
-        ])
-        .unwrap();
-        let decision = merged_route_decision(
-            &policy,
-            &DnsCache::default(),
-            None,
-            "intranet.example",
-            Some(10),
-            Instant::now(),
-        );
-        assert_eq!(decision.source, "intranet.example");
-        assert_eq!(decision.priority, Some(10));
-        assert_eq!(decision.action, RuleAction::Direct);
-        assert!(!decision.track);
-    }
-
-    #[test]
-    fn higher_priority_domain_rule_beats_app_rule() {
-        let policy = Policy::new(&[
-            domain_rule("intranet\\.example", RuleAction::Vpn, 10),
-            app_rule(RuleAction::Vpn, 20),
-        ])
-        .unwrap();
-        let decision = merged_route_decision(
-            &policy,
-            &DnsCache::default(),
-            None,
-            "intranet.example",
-            Some(20),
-            Instant::now(),
-        );
-        assert_eq!(decision.source, "intranet.example");
-        assert_eq!(decision.priority, Some(10));
-        assert_eq!(decision.action, RuleAction::Vpn);
-        assert!(decision.track);
-    }
-
-    #[test]
-    fn transport_host_stays_direct_even_for_vpn_app() {
-        let policy = Policy::new(&[app_rule(RuleAction::Vpn, 10)]).unwrap();
-        let decision = merged_route_decision(
-            &policy,
-            &DnsCache::default(),
-            Some("vpn.example.com"),
-            "vpn.example.com",
-            Some(10),
-            Instant::now(),
-        );
-        assert_eq!(decision.source, "vpn.example.com");
-        assert_eq!(decision.priority, None);
-        assert_eq!(decision.action, RuleAction::Direct);
-        assert!(decision.track);
-    }
-
-    #[test]
-    fn invalid_domain_stays_direct_for_app_origin() {
-        let policy = Policy::new(&[app_rule(RuleAction::Vpn, 10)]).unwrap();
-        let decision = merged_route_decision(
-            &policy,
-            &DnsCache::default(),
-            None,
-            "_sip._tcp.example.com",
-            Some(10),
-            Instant::now(),
-        );
-        assert_eq!(decision.source, "_sip._tcp.example.com");
-        assert_eq!(decision.priority, None);
-        assert_eq!(decision.action, RuleAction::Direct);
-        assert!(!decision.track);
-    }
-
-    #[test]
-    fn origin_for_missing_rule_is_direct_untracked() {
-        let policy = Policy::new(&[app_rule(RuleAction::Vpn, 10)]).unwrap();
-        let decision = merged_route_decision(
-            &policy,
-            &DnsCache::default(),
-            None,
-            "intranet.example",
-            Some(99),
-            Instant::now(),
-        );
-        assert_eq!(decision.source, "intranet.example");
-        assert_eq!(decision.priority, Some(99));
-        assert_eq!(decision.action, RuleAction::Direct);
-        assert!(!decision.track);
-    }
-
     #[tokio::test]
     async fn dns_route_without_origin_matches_route_decision() {
         let net = Net::new(tokio::runtime::Handle::current()).unwrap();
@@ -2482,123 +1130,5 @@ mod tests {
         assert_eq!(route.action, action);
         assert_eq!(route.track, track);
         assert_eq!(route.upstreams, vec!["10.0.0.1".parse::<IpAddr>().unwrap()]);
-    }
-
-    #[test]
-    fn build_nft_plan_carries_dns_plan() {
-        let policy = Policy::new(&[app_rule(RuleAction::Vpn, 10)]).unwrap();
-        let cgroups = BTreeMap::from([(10, "g1_p10".to_string())]);
-        let dns = DnsPlan {
-            listen_addr: Ipv4Addr::new(127, 0, 0, 53),
-            redirects: vec![DnsRedirect {
-                cgroup_path: "splitun/g1_p10".into(),
-                target: Ipv4Addr::new(127, 0, 0, 100),
-            }],
-        };
-        let plan = build_nft_plan(
-            &policy,
-            &BTreeMap::new(),
-            &empty_ipv6(),
-            &cgroups,
-            &[],
-            false,
-            None,
-            Some(&dns),
-        )
-        .unwrap();
-        assert_eq!(plan.dns, Some(dns));
-    }
-
-    #[test]
-    fn dns_plan_maps_app_priorities_to_origin_listeners() {
-        let listen_addr = Some(SocketAddr::from(([127, 0, 0, 53], 53)));
-        let cgroup_dirs = BTreeMap::from([
-            (20, "g1_p20".to_string()),
-            (15, "g1_p15".to_string()),
-            (10, "g1_p10".to_string()),
-        ]);
-        let addresses = BTreeMap::from([
-            (20, Ipv4Addr::new(127, 0, 0, 101)),
-            (10, Ipv4Addr::new(127, 0, 0, 100)),
-        ]);
-        let plan = dns_plan_for(listen_addr, &cgroup_dirs, &addresses).expect("plan");
-        assert_eq!(plan.listen_addr, Ipv4Addr::new(127, 0, 0, 53));
-        assert_eq!(
-            plan.redirects,
-            vec![
-                DnsRedirect {
-                    cgroup_path: "splitun/g1_p10".into(),
-                    target: Ipv4Addr::new(127, 0, 0, 100),
-                },
-                DnsRedirect {
-                    cgroup_path: "splitun/g1_p20".into(),
-                    target: Ipv4Addr::new(127, 0, 0, 101),
-                },
-            ]
-        );
-    }
-    fn free_loopback_port() -> u16 {
-        let listener = std::net::TcpListener::bind((Ipv4Addr::new(127, 0, 0, 100), 0)).unwrap();
-        listener.local_addr().unwrap().port()
-    }
-
-    #[tokio::test]
-    async fn origin_listeners_get_distinct_addresses_and_reuse_by_priority() {
-        let port = free_loopback_port();
-        let policy =
-            Policy::new(&[app_rule(RuleAction::Vpn, 10), app_rule(RuleAction::Vpn, 20)]).unwrap();
-        let bindings = build_origin_listeners(&policy, &BTreeMap::new(), port)
-            .await
-            .unwrap();
-        assert_eq!(bindings.len(), 2);
-        assert_eq!(bindings[0].address, Ipv4Addr::new(127, 0, 0, 100));
-        assert_eq!(bindings[1].address, Ipv4Addr::new(127, 0, 0, 101));
-        assert!(bindings[0].sockets.is_some());
-        assert!(bindings[1].sockets.is_some());
-
-        let existing = BTreeMap::from([(10, bindings[0].address)]);
-        let reused = build_origin_listeners(&policy, &existing, port)
-            .await
-            .unwrap();
-        assert_eq!(reused[0].address, bindings[0].address);
-        assert!(reused[0].sockets.is_none());
-        // The first run's sockets are still held here, so the second rule skips
-        // both its previous address and the reused one.
-        assert_eq!(reused[1].address, Ipv4Addr::new(127, 0, 0, 102));
-        assert!(reused[1].sockets.is_some());
-    }
-
-    #[tokio::test]
-    async fn origin_listeners_skip_occupied_addresses() {
-        let port = free_loopback_port();
-        let occupied = tokio::net::TcpListener::bind((Ipv4Addr::new(127, 0, 0, 100), port))
-            .await
-            .unwrap();
-        let policy = Policy::new(&[app_rule(RuleAction::Vpn, 10)]).unwrap();
-        let bindings = build_origin_listeners(&policy, &BTreeMap::new(), port)
-            .await
-            .unwrap();
-        assert_eq!(bindings[0].address, Ipv4Addr::new(127, 0, 0, 101));
-        drop(occupied);
-    }
-
-    #[tokio::test]
-    async fn origin_listeners_reject_more_app_rules_than_addresses() {
-        let rules: Vec<Rule> = (0..=MAX_APP_DNS_LISTENERS)
-            .map(|priority| Rule {
-                match_rule: RuleMatch::App {
-                    pattern: format!("app{priority}"),
-                },
-                action: RuleAction::Vpn,
-                priority: u32::from(priority),
-                enabled: true,
-            })
-            .collect();
-        let policy = Policy::new(&rules).unwrap();
-        let error = match build_origin_listeners(&policy, &BTreeMap::new(), 0).await {
-            Ok(_) => panic!("expected the app rule limit to be enforced"),
-            Err(error) => error,
-        };
-        assert!(error.contains("too many app rules"), "{error}");
     }
 }
