@@ -55,6 +55,12 @@ pub struct Ipv4Config {
     pub prefix_len: u8,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ipv6Config {
+    pub address: Ipv6Addr,
+    pub prefix_len: u8,
+}
+
 /// One server entry from the AnyConnect XML profile supplied by the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredServer {
@@ -66,6 +72,7 @@ pub struct DiscoveredServer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelConfig {
     pub ipv4: Option<Ipv4Config>,
+    pub ipv6: Option<Ipv6Config>,
     pub mtu: Option<u32>,
     /// Address of the VPN server the library connected to, used to keep the
     /// tunnel's transport connection out of the tunnel itself.
@@ -749,6 +756,19 @@ unsafe fn read_tunnel_config(
         }
     };
 
+    let ipv6 = match parse_ipv6_config(unsafe { cstr_option(info.addr6) }, unsafe {
+        cstr_option(info.netmask6)
+    }) {
+        Ok(ipv6) => ipv6,
+        Err(error) => {
+            tracing::warn!(
+                target: "splitun::openconnect",
+                "ignoring invalid IPv6 tunnel configuration: {error}"
+            );
+            None
+        }
+    };
+
     let mtu = u32::try_from(info.mtu).ok().filter(|mtu| *mtu > 0);
 
     let server_ip =
@@ -782,12 +802,56 @@ unsafe fn read_tunnel_config(
 
     Ok(TunnelConfig {
         ipv4,
+        ipv6,
         mtu,
         server_ip,
         dns_servers,
         transport_addrs: transport_addrs.into_iter().collect(),
         server_list: Vec::new(),
     })
+}
+
+fn parse_ipv6_config(
+    addr6: Option<String>,
+    netmask6: Option<String>,
+) -> Result<Option<Ipv6Config>, Error> {
+    let addr6 = addr6.filter(|value| !value.is_empty());
+    let netmask6 = netmask6.filter(|value| !value.is_empty());
+    let Some(netmask6) = netmask6 else {
+        if addr6.is_none() {
+            return Ok(None);
+        }
+        return Err(Error::TunnelConfig(
+            "server supplied an incomplete IPv6 configuration".into(),
+        ));
+    };
+    let Some((address, prefix)) = netmask6.split_once('/') else {
+        return Err(Error::TunnelConfig(
+            "invalid IPv6 netmask from server".into(),
+        ));
+    };
+    let address = address
+        .parse::<Ipv6Addr>()
+        .map_err(|_| Error::TunnelConfig("invalid IPv6 address from server".into()))?;
+    let prefix_len = prefix
+        .parse::<u8>()
+        .ok()
+        .filter(|len| *len <= 128)
+        .ok_or_else(|| Error::TunnelConfig("invalid IPv6 prefix length from server".into()))?;
+    if let Some(addr6) = addr6 {
+        let matches = addr6
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|parsed| parsed == address);
+        if !matches {
+            return Err(Error::TunnelConfig(
+                "server supplied conflicting IPv6 addresses".into(),
+            ));
+        }
+    }
+    Ok(Some(Ipv6Config {
+        address,
+        prefix_len,
+    }))
 }
 
 fn prefix_len_from_netmask(mask: Ipv4Addr) -> Option<u8> {
@@ -801,6 +865,12 @@ fn prefix_len_from_netmask(mask: Ipv4Addr) -> Option<u8> {
 }
 
 impl fmt::Display for Ipv4Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.address, self.prefix_len)
+    }
+}
+
+impl fmt::Display for Ipv6Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}", self.address, self.prefix_len)
     }
@@ -1000,6 +1070,48 @@ mod tests {
     fn empty_option() -> ffi::oc_form_opt {
         // SAFETY: all-zero is a valid empty option; pointers are filled in below.
         unsafe { std::mem::zeroed() }
+    }
+
+    #[test]
+    fn parse_ipv6_config_accepts_complete_matching_config() {
+        assert_eq!(
+            parse_ipv6_config(Some("2001:db8::5".into()), Some("2001:db8::5/64".into())).unwrap(),
+            Some(Ipv6Config {
+                address: "2001:db8::5".parse().unwrap(),
+                prefix_len: 64,
+            })
+        );
+        assert_eq!(
+            parse_ipv6_config(None, Some("2001:db8::5/64".into())).unwrap(),
+            Some(Ipv6Config {
+                address: "2001:db8::5".parse().unwrap(),
+                prefix_len: 64,
+            })
+        );
+        assert_eq!(parse_ipv6_config(None, None).unwrap(), None);
+        assert_eq!(
+            parse_ipv6_config(Some(String::new()), Some(String::new())).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_ipv6_config_rejects_incomplete_or_invalid_config() {
+        for (addr6, netmask6) in [
+            (Some("2001:db8::5"), None),
+            (Some("2001:db8::5"), Some("")),
+            (Some("2001:db8::6"), Some("2001:db8::5/64")),
+            (Some("not-an-address"), Some("2001:db8::5/64")),
+            (None, Some("2001:db8::5/129")),
+            (None, Some("2001:db8::5")),
+            (None, Some("nope/64")),
+        ] {
+            let result = parse_ipv6_config(addr6.map(str::to_owned), netmask6.map(str::to_owned));
+            assert!(
+                matches!(result, Err(Error::TunnelConfig(_))),
+                "{addr6:?} {netmask6:?} -> {result:?}"
+            );
+        }
     }
 
     #[test]
