@@ -211,6 +211,7 @@ impl NetworkSession {
             bypass: &bypass,
             kill_switch: true,
             snat_source: None,
+            snat_source_v6: None,
             dns: dns_plan.as_ref(),
         }) {
             Ok(plan) => plan,
@@ -279,6 +280,7 @@ impl NetworkSession {
             bypass: &bypass_for(server_ip, &transport_addrs),
             kill_switch: false,
             snat_source: state.applied.as_ref().map(AppliedTunnel::address),
+            snat_source_v6: state.applied.as_ref().and_then(AppliedTunnel::ipv6_address),
             dns: dns_plan.as_ref(),
         }) {
             Ok(plan) => plan,
@@ -360,6 +362,7 @@ impl NetworkSession {
             bypass: &bypass_for(server_ip, &transport_addrs),
             kill_switch: false,
             snat_source: state.applied.as_ref().map(AppliedTunnel::address),
+            snat_source_v6: state.applied.as_ref().and_then(AppliedTunnel::ipv6_address),
             dns: dns_plan.as_ref(),
         }) {
             Ok(plan) => plan,
@@ -440,6 +443,7 @@ impl NetworkSession {
             bypass: &bypass,
             kill_switch: true,
             snat_source: None,
+            snat_source_v6: None,
             dns: dns_plan.as_ref(),
         })?;
         drop(state);
@@ -485,6 +489,7 @@ impl NetworkSession {
                 bypass: &bypass,
                 kill_switch: state.degraded,
                 snat_source: state.applied.as_ref().map(AppliedTunnel::address),
+                snat_source_v6: state.applied.as_ref().and_then(AppliedTunnel::ipv6_address),
                 dns: dns_plan.as_ref(),
             })?;
             drop(state);
@@ -627,6 +632,7 @@ impl NetworkSession {
                 bypass: &bypass,
                 kill_switch: state.degraded,
                 snat_source: state.applied.as_ref().map(AppliedTunnel::address),
+                snat_source_v6: state.applied.as_ref().and_then(AppliedTunnel::ipv6_address),
                 dns: dns_plan.as_ref(),
             })?;
             drop(state);
@@ -737,6 +743,7 @@ impl NetworkSession {
                 bypass: &bypass,
                 kill_switch: state.degraded,
                 snat_source: state.applied.as_ref().map(AppliedTunnel::address),
+                snat_source_v6: state.applied.as_ref().and_then(AppliedTunnel::ipv6_address),
                 dns: dns_plan.as_ref(),
             })?;
             drop(state);

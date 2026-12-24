@@ -22,6 +22,7 @@ pub(super) struct PlanInputs<'a> {
     pub(super) bypass: &'a [IpAddr],
     pub(super) kill_switch: bool,
     pub(super) snat_source: Option<Ipv4Addr>,
+    pub(super) snat_source_v6: Option<Ipv6Addr>,
     pub(super) dns: Option<&'a DnsPlan>,
 }
 
@@ -34,6 +35,7 @@ pub(super) fn build_nft_plan(inputs: PlanInputs<'_>) -> Result<NftPlan, String> 
         bypass,
         kill_switch,
         snat_source,
+        snat_source_v6,
         dns,
     } = inputs;
     let mut rules = Vec::with_capacity(policy.compiled_rules().len());
@@ -79,6 +81,7 @@ pub(super) fn build_nft_plan(inputs: PlanInputs<'_>) -> Result<NftPlan, String> 
         bypass: bypass.to_vec(),
         kill_switch,
         snat_source,
+        snat_source_v6,
         dns: dns.cloned(),
     })
 }
@@ -97,6 +100,7 @@ pub(super) fn build_kill_switch_plan(state: &SessionState) -> Result<NftPlan, St
         bypass: &bypass,
         kill_switch: true,
         snat_source: None,
+        snat_source_v6: None,
         dns: dns_plan.as_ref(),
     })
 }
@@ -197,6 +201,7 @@ mod tests {
             bypass: &[],
             kill_switch: false,
             snat_source: None,
+            snat_source_v6: None,
             dns: None,
         })
         .unwrap();
@@ -235,10 +240,29 @@ mod tests {
             bypass: &[],
             kill_switch: false,
             snat_source: Some(source),
+            snat_source_v6: None,
             dns: None,
         })
         .unwrap();
         assert_eq!(plan.snat_source, Some(source));
+    }
+
+    #[test]
+    fn nft_plan_carries_ipv6_tunnel_source() {
+        let source = "2001:db8::5".parse().unwrap();
+        let plan = build_nft_plan(PlanInputs {
+            policy: &Policy::default(),
+            rule_ips: &BTreeMap::new(),
+            ipv6_rule_ips: &empty_ipv6(),
+            cgroup_dirs: &BTreeMap::new(),
+            bypass: &[],
+            kill_switch: false,
+            snat_source: None,
+            snat_source_v6: Some(source),
+            dns: None,
+        })
+        .unwrap();
+        assert_eq!(plan.snat_source_v6, Some(source));
     }
 
     #[test]
@@ -260,6 +284,7 @@ mod tests {
             bypass: &[],
             kill_switch: true,
             snat_source: None,
+            snat_source_v6: None,
             dns: None,
         })
         .unwrap();
@@ -294,6 +319,7 @@ mod tests {
             bypass: &[],
             kill_switch: false,
             snat_source: None,
+            snat_source_v6: None,
             dns: None,
         })
         .unwrap_err();
@@ -319,6 +345,7 @@ mod tests {
             bypass: &[],
             kill_switch: false,
             snat_source: None,
+            snat_source_v6: None,
             dns: Some(&dns),
         })
         .unwrap();

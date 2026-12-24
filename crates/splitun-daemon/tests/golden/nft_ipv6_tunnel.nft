@@ -1,0 +1,24 @@
+destroy table ip splitun
+destroy table ip6 splitun
+table ip splitun {
+    chain output {
+        type route hook output priority mangle; policy accept;
+        socket cgroupv2 level 2 "splitun/g1_p10" meta mark 0 meta mark set 0x53 accept
+    }
+}
+table ip6 splitun {
+    set r6_20 {
+        type ipv6_addr
+        elements = { 2001:db8::20 }
+    }
+    chain output {
+        type route hook output priority mangle; policy accept;
+        ip6 daddr 2001:db8::1 accept
+        socket cgroupv2 level 2 "splitun/g1_p10" meta mark 0 meta mark set 0x53 accept
+        ip6 daddr @r6_20 meta mark 0 meta mark set 0x53 accept
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        meta mark 0x53 snat to 2001:db8::5
+    }
+}

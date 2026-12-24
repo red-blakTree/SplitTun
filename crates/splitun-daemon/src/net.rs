@@ -14,10 +14,11 @@ use std::time::Duration;
 
 use futures_util::TryStreamExt;
 use netlink_packet_route::AddressFamily;
+use netlink_packet_route::address::{AddressAttribute, AddressFlags};
 use netlink_packet_route::route::{RouteMessage, RouteProtocol, RouteScope};
 use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
 use rtnetlink::{AddressMessageBuilder, Handle, IpVersion, LinkUnspec, RouteMessageBuilder};
-use splitun_openconnect::TunnelConfig;
+use splitun_openconnect::{Ipv6Config, TunnelConfig};
 use splitun_protocol::RuleAction as PolicyAction;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -59,8 +60,9 @@ pub enum NftMatch {
         name: String,
         addresses: BTreeSet<Ipv4Addr>,
     },
-    /// IPv6 destinations are never routed into the IPv4-only tunnel; matching
-    /// VPN-rule traffic is dropped instead of leaking outside the tunnel.
+    /// IPv6 destinations matched by VPN rules are marked into the IPv6 tunnel
+    /// when a tunnel path exists, otherwise they are dropped instead of
+    /// leaking outside the tunnel.
     Ipv6Set {
         name: String,
         addresses: BTreeSet<Ipv6Addr>,
@@ -99,10 +101,23 @@ pub struct NftPlan {
     /// interface's address; SNAT makes the VPN peer see the tunnel address
     /// and conntrack translates replies back to the socket.
     pub snat_source: Option<Ipv4Addr>,
+    /// Tunnel IPv6 address used for SNAT of marked IPv6 packets when an IPv6
+    /// path is installed. `None` keeps VPN-matched IPv6 traffic dropping.
+    pub snat_source_v6: Option<Ipv6Addr>,
     /// Per-app DNS listeners and the cgroup-scoped DNAT rules that feed them.
     /// `None` keeps DNS on the domain rules only.
     pub dns: Option<DnsPlan>,
 }
+/// IPv6 components installed for one tunnel session; absent when the server
+/// did not provide IPv6 configuration or installation failed.
+#[derive(Clone)]
+struct AppliedIpv6 {
+    address: Ipv6Addr,
+    prefix_len: u8,
+    route: RouteMessage,
+    rule: RuleMessage,
+}
+
 /// State installed for one tunnel session; removed when the session ends.
 #[derive(Clone)]
 pub struct AppliedTunnel {
@@ -111,11 +126,33 @@ pub struct AppliedTunnel {
     prefix_len: u8,
     route: RouteMessage,
     rule: RuleMessage,
+    ipv6: Option<AppliedIpv6>,
 }
 
 impl AppliedTunnel {
     pub fn address(&self) -> Ipv4Addr {
         self.address
+    }
+
+    pub fn ipv6_address(&self) -> Option<Ipv6Addr> {
+        self.ipv6.as_ref().map(|ipv6| ipv6.address)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(ipv6: Option<Ipv6Addr>) -> Self {
+        Self {
+            ifindex: 0,
+            address: Ipv4Addr::new(127, 0, 0, 1),
+            prefix_len: 32,
+            route: RouteMessage::default(),
+            rule: RuleMessage::default(),
+            ipv6: ipv6.map(|address| AppliedIpv6 {
+                address,
+                prefix_len: 128,
+                route: RouteMessage::default(),
+                rule: RuleMessage::default(),
+            }),
+        }
     }
 }
 
@@ -166,7 +203,8 @@ impl Net {
             .table_id(POLICY_TABLE)
             .build();
         if let Err(error) = self.handle.route().add(route.clone()).execute().await {
-            self.rollback_address(ifindex, ipv4).await;
+            self.rollback_address(ifindex, IpAddr::V4(ipv4.address), ipv4.prefix_len)
+                .await;
             return Err(match error {
                 rtnetlink::Error::NetlinkError(err) if err.raw_code().abs() == libc::EEXIST => {
                     format!("route in table {POLICY_TABLE} already exists; refusing to override it")
@@ -179,7 +217,8 @@ impl Net {
         *request.message_mut() = policy_rule_message();
         if let Err(error) = request.execute().await {
             self.rollback_route(route).await;
-            self.rollback_address(ifindex, ipv4).await;
+            self.rollback_address(ifindex, IpAddr::V4(ipv4.address), ipv4.prefix_len)
+                .await;
             return Err(match error {
                 rtnetlink::Error::NetlinkError(err) if err.raw_code().abs() == libc::EEXIST => {
                     format!(
@@ -190,12 +229,73 @@ impl Net {
             });
         }
 
+        let ipv6 = match config.ipv6.as_ref() {
+            Some(ipv6) => self.apply_ipv6(ifindex, ipv6).await,
+            None => None,
+        };
+
         Ok(AppliedTunnel {
             ifindex,
             address: ipv4.address,
             prefix_len: ipv4.prefix_len,
             route,
             rule: policy_rule_message(),
+            ipv6,
+        })
+    }
+
+    /// Install the optional IPv6 tunnel path. Any failure rolls back only the
+    /// IPv6 components and returns `None` so the IPv4 session still works and
+    /// callers keep IPv6 fail-closed.
+    async fn apply_ipv6(&self, ifindex: u32, ipv6: &Ipv6Config) -> Option<AppliedIpv6> {
+        // Install the server prefix as a host address and skip DAD: a /128
+        // avoids installing a connected route that would capture the IPv6
+        // prefix on the main table before policy routing.
+        let mut address_request = self
+            .handle
+            .address()
+            .add(ifindex, IpAddr::V6(ipv6.address), 128);
+        address_request
+            .message_mut()
+            .attributes
+            .push(AddressAttribute::Flags(AddressFlags::Nodad));
+        if let Err(error) = address_request.execute().await {
+            tracing::warn!(
+                "failed to add IPv6 address {} to {TUN_NAME}: {error}",
+                ipv6.address
+            );
+            return None;
+        }
+
+        let route = RouteMessageBuilder::<Ipv6Addr>::new()
+            .destination_prefix(Ipv6Addr::UNSPECIFIED, 0)
+            .output_interface(ifindex)
+            .scope(RouteScope::Link)
+            .protocol(SPLITUN_ROUTE_PROTOCOL)
+            .table_id(POLICY_TABLE)
+            .build();
+        if let Err(error) = self.handle.route().add(route.clone()).execute().await {
+            tracing::warn!("failed to add IPv6 split-tunnel route: {error}");
+            self.rollback_address(ifindex, IpAddr::V6(ipv6.address), 128)
+                .await;
+            return None;
+        }
+
+        let mut request = self.handle.rule().add();
+        *request.message_mut() = ipv6_policy_rule_message();
+        if let Err(error) = request.execute().await {
+            tracing::warn!("failed to add IPv6 fwmark policy rule: {error}");
+            self.rollback_route(route).await;
+            self.rollback_address(ifindex, IpAddr::V6(ipv6.address), 128)
+                .await;
+            return None;
+        }
+
+        Some(AppliedIpv6 {
+            address: ipv6.address,
+            prefix_len: 128,
+            route,
+            rule: ipv6_policy_rule_message(),
         })
     }
 
@@ -227,11 +327,42 @@ impl Net {
             ));
         }
         if let Err(error) = self
-            .delete_address(applied.ifindex, applied.address, applied.prefix_len)
+            .delete_address(
+                applied.ifindex,
+                IpAddr::V4(applied.address),
+                applied.prefix_len,
+            )
             .await
             && first_error.is_none()
         {
             first_error = Some(error);
+        }
+        if let Some(ipv6) = &applied.ipv6 {
+            if let Err(error) = self.handle.rule().del(ipv6.rule.clone()).execute().await
+                && !is_benign_cleanup_error(&error)
+                && first_error.is_none()
+            {
+                tracing::warn!("failed to delete IPv6 fwmark policy rule during cleanup: {error}");
+                first_error = Some(format!(
+                    "failed to delete IPv6 fwmark policy rule during cleanup: {error}"
+                ));
+            }
+            if let Err(error) = self.handle.route().del(ipv6.route.clone()).execute().await
+                && !is_benign_cleanup_error(&error)
+                && first_error.is_none()
+            {
+                tracing::warn!("failed to delete IPv6 split-tunnel route during cleanup: {error}");
+                first_error = Some(format!(
+                    "failed to delete IPv6 split-tunnel route during cleanup: {error}"
+                ));
+            }
+            if let Err(error) = self
+                .delete_address(applied.ifindex, IpAddr::V6(ipv6.address), ipv6.prefix_len)
+                .await
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
         }
         first_error.map_or(Ok(()), Err)
     }
@@ -244,11 +375,8 @@ impl Net {
         }
     }
 
-    async fn rollback_address(&self, ifindex: u32, ipv4: &splitun_openconnect::Ipv4Config) {
-        if let Err(error) = self
-            .delete_address(ifindex, ipv4.address, ipv4.prefix_len)
-            .await
-        {
+    async fn rollback_address(&self, ifindex: u32, address: IpAddr, prefix_len: u8) {
+        if let Err(error) = self.delete_address(ifindex, address, prefix_len).await {
             tracing::warn!("failed to roll back tunnel address: {error}");
         }
     }
@@ -256,13 +384,19 @@ impl Net {
     async fn delete_address(
         &self,
         ifindex: u32,
-        address: Ipv4Addr,
+        address: IpAddr,
         prefix_len: u8,
     ) -> Result<(), String> {
-        let message = AddressMessageBuilder::<Ipv4Addr>::new()
-            .index(ifindex)
-            .address(address, prefix_len)
-            .build();
+        let message = match address {
+            IpAddr::V4(address) => AddressMessageBuilder::<Ipv4Addr>::new()
+                .index(ifindex)
+                .address(address, prefix_len)
+                .build(),
+            IpAddr::V6(address) => AddressMessageBuilder::<Ipv6Addr>::new()
+                .index(ifindex)
+                .address(address, prefix_len)
+                .build(),
+        };
         if let Err(error) = self.handle.address().del(message).execute().await
             && !is_benign_cleanup_error(&error)
         {
@@ -276,8 +410,16 @@ impl Net {
 }
 
 fn policy_rule_message() -> RuleMessage {
+    policy_rule_message_for(AddressFamily::Inet)
+}
+
+fn ipv6_policy_rule_message() -> RuleMessage {
+    policy_rule_message_for(AddressFamily::Inet6)
+}
+
+fn policy_rule_message_for(family: AddressFamily) -> RuleMessage {
     let mut message = RuleMessage::default();
-    message.header.family = AddressFamily::Inet;
+    message.header.family = family;
     message.header.action = RuleAction::ToTable;
     message.header.table = POLICY_TABLE as u8;
     message.attributes.push(RuleAttribute::FwMark(FWMARK));
@@ -444,17 +586,22 @@ pub fn render_nft_ruleset(plan: &NftPlan) -> String {
             }
             NftMatch::Ipv4Set { .. } => continue,
         };
-        // IPv6 has no tunnel path at all, so VPN-matched IPv6 traffic is
-        // dropped regardless of the tunnel state.
-        let term = match rule.action {
-            PolicyAction::Vpn => {
-                format!("        {matcher} meta mark != 0x{BYPASS_MARK:x} drop\n")
-            }
-            PolicyAction::Direct => format!("        {matcher} accept\n"),
-        };
-        script.push_str(&term);
+        // Without an installed IPv6 tunnel path, VPN-matched IPv6 traffic is
+        // dropped; with one it is marked into the IPv6 tunnel unless the kill
+        // switch is armed.
+        let drop_ipv6 = plan.kill_switch || plan.snat_source_v6.is_none();
+        script.push_str(&render_term(&matcher, rule.action, drop_ipv6));
     }
-    script.push_str("    }\n}\n");
+    script.push_str("    }\n");
+    if let Some(source) = plan.snat_source_v6 {
+        script.push_str("    chain postrouting {\n");
+        script.push_str("        type nat hook postrouting priority srcnat; policy accept;\n");
+        script.push_str(&format!(
+            "        meta mark 0x{FWMARK:x} snat to {source}\n"
+        ));
+        script.push_str("    }\n");
+    }
+    script.push_str("}\n");
     script
 }
 
@@ -560,6 +707,27 @@ async fn cleanup_residual_with_handle(handle: &Handle) -> Result<(), String> {
         }
     }
 
+    let mut ipv6_rules = handle.rule().get(IpVersion::V6).execute();
+    let mut stale_ipv6_rules = Vec::new();
+    while let Some(rule) = ipv6_rules
+        .try_next()
+        .await
+        .map_err(|e| format!("failed to dump IPv6 policy rules: {e}"))?
+    {
+        if is_split_policy_rule(&rule) {
+            stale_ipv6_rules.push(rule);
+        }
+    }
+    for rule in stale_ipv6_rules {
+        if let Err(error) = handle.rule().del(rule).execute().await
+            && !is_benign_cleanup_error(&error)
+        {
+            let message = format!("failed to remove residual SplitTun IPv6 policy rule: {error}");
+            tracing::warn!("{message}");
+            errors.push(message);
+        }
+    }
+
     let mut routes = handle
         .route()
         .get(RouteMessageBuilder::<Ipv4Addr>::new().build())
@@ -579,6 +747,30 @@ async fn cleanup_residual_with_handle(handle: &Handle) -> Result<(), String> {
             && !is_benign_cleanup_error(&error)
         {
             let message = format!("failed to remove residual SplitTun route: {error}");
+            tracing::warn!("{message}");
+            errors.push(message);
+        }
+    }
+
+    let mut ipv6_routes = handle
+        .route()
+        .get(RouteMessageBuilder::<Ipv6Addr>::new().build())
+        .execute();
+    let mut stale_ipv6 = Vec::new();
+    while let Some(route) = ipv6_routes
+        .try_next()
+        .await
+        .map_err(|e| format!("failed to dump IPv6 routes: {e}"))?
+    {
+        if route.header.protocol == SPLITUN_ROUTE_PROTOCOL {
+            stale_ipv6.push(route);
+        }
+    }
+    for route in stale_ipv6 {
+        if let Err(error) = handle.route().del(route).execute().await
+            && !is_benign_cleanup_error(&error)
+        {
+            let message = format!("failed to remove residual SplitTun IPv6 route: {error}");
             tracing::warn!("{message}");
             errors.push(message);
         }
@@ -679,6 +871,7 @@ mod tests {
             ],
             kill_switch: false,
             snat_source: None,
+            snat_source_v6: None,
             dns: None,
         };
         let script = render_nft_ruleset(&plan);
@@ -773,6 +966,7 @@ mod tests {
             bypass: Vec::new(),
             kill_switch: true,
             snat_source: None,
+            snat_source_v6: None,
             dns: None,
         };
         let script = render_nft_ruleset(&plan);
@@ -808,6 +1002,7 @@ mod tests {
             bypass: Vec::new(),
             kill_switch: false,
             snat_source: None,
+            snat_source_v6: None,
             dns: Some(DnsPlan {
                 listen_addr: Ipv4Addr::new(127, 0, 0, 53),
                 redirects: vec![DnsRedirect {
@@ -875,6 +1070,33 @@ mod tests {
         assert!(!script.contains("accept\n"), "{script}");
     }
 
+    fn ipv6_tunnel_plan() -> NftPlan {
+        NftPlan {
+            rules: vec![
+                NftRule {
+                    priority: 10,
+                    action: PolicyAction::Vpn,
+                    matcher: NftMatch::Cgroup {
+                        path: "splitun/g1_p10".into(),
+                    },
+                },
+                NftRule {
+                    priority: 20,
+                    action: PolicyAction::Vpn,
+                    matcher: NftMatch::Ipv6Set {
+                        name: "r6_20".into(),
+                        addresses: BTreeSet::from(["2001:db8::20".parse().unwrap()]),
+                    },
+                },
+            ],
+            bypass: vec![IpAddr::V6("2001:db8::1".parse().unwrap())],
+            kill_switch: false,
+            snat_source: None,
+            snat_source_v6: Some("2001:db8::5".parse().unwrap()),
+            dns: None,
+        }
+    }
+
     fn golden_full_plan() -> NftPlan {
         NftPlan {
             rules: vec![
@@ -918,6 +1140,7 @@ mod tests {
             ],
             kill_switch: false,
             snat_source: Some(Ipv4Addr::new(10, 21, 117, 29)),
+            snat_source_v6: None,
             dns: Some(DnsPlan {
                 listen_addr: Ipv4Addr::new(127, 0, 0, 53),
                 redirects: vec![
@@ -977,6 +1200,7 @@ mod tests {
             ],
             kill_switch: true,
             snat_source: None,
+            snat_source_v6: None,
             dns: None,
         }
     }
@@ -1037,6 +1261,7 @@ mod tests {
             bypass: Vec::new(),
             kill_switch: false,
             snat_source: None,
+            snat_source_v6: None,
             dns: None,
         }
     }
@@ -1074,5 +1299,94 @@ mod tests {
             include_str!("../tests/golden/nft_mixed_direct_vpn_ipv6.nft"),
             "mixed ruleset output changed; update the golden fixture only for an intentional output change"
         );
+    }
+
+    #[test]
+    fn applied_tunnel_reports_ipv6_address() {
+        assert_eq!(AppliedTunnel::for_test(None).ipv6_address(), None);
+        let address = "2001:db8::5".parse().unwrap();
+        assert_eq!(
+            AppliedTunnel::for_test(Some(address)).ipv6_address(),
+            Some(address)
+        );
+    }
+
+    #[test]
+    fn ipv6_policy_rule_carries_mark_mask_and_table() {
+        let rule = ipv6_policy_rule_message();
+        assert_eq!(rule.header.family, AddressFamily::Inet6);
+        assert_eq!(rule.header.action, RuleAction::ToTable);
+        assert_eq!(rule.header.table as u32, POLICY_TABLE);
+        assert!(rule.attributes.contains(&RuleAttribute::FwMark(FWMARK)));
+        assert!(rule.attributes.contains(&RuleAttribute::FwMask(u32::MAX)));
+        assert!(
+            rule.attributes
+                .contains(&RuleAttribute::Priority(POLICY_RULE_PRIORITY))
+        );
+        assert!(is_split_policy_rule(&rule));
+    }
+
+    #[test]
+    fn nft_ruleset_matches_golden_ipv6_tunnel_plan() {
+        let script = render_nft_ruleset(&ipv6_tunnel_plan());
+        assert_eq!(
+            script,
+            include_str!("../tests/golden/nft_ipv6_tunnel.nft"),
+            "IPv6 tunnel ruleset output changed; update the golden fixture only for an intentional output change"
+        );
+    }
+
+    #[test]
+    fn ipv6_tunnel_marks_vpn_matches_and_snats() {
+        let mut plan = ipv6_tunnel_plan();
+        let script = render_nft_ruleset(&plan);
+        assert!(
+            script.contains(
+                "socket cgroupv2 level 2 \"splitun/g1_p10\" meta mark 0 meta mark set 0x53 accept"
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains("ip6 daddr @r6_20 meta mark 0 meta mark set 0x53 accept"),
+            "{script}"
+        );
+        assert!(
+            script.contains("meta mark 0x53 snat to 2001:db8::5"),
+            "{script}"
+        );
+
+        plan.kill_switch = true;
+        let script = render_nft_ruleset(&plan);
+        assert!(
+            script.contains("socket cgroupv2 level 2 \"splitun/g1_p10\" meta mark != 0x54 drop"),
+            "{script}"
+        );
+        assert!(
+            script.contains("ip6 daddr @r6_20 meta mark != 0x54 drop"),
+            "{script}"
+        );
+        assert!(!script.contains("meta mark set 0x53"), "{script}");
+    }
+
+    #[test]
+    fn ipv6_without_tunnel_keeps_dropping_vpn_matches() {
+        let plan = NftPlan {
+            rules: vec![NftRule {
+                priority: 10,
+                action: PolicyAction::Vpn,
+                matcher: NftMatch::Ipv6Set {
+                    name: "r6_10".into(),
+                    addresses: BTreeSet::from(["2001:db8::10".parse().unwrap()]),
+                },
+            }],
+            snat_source_v6: None,
+            ..NftPlan::default()
+        };
+        let script = render_nft_ruleset(&plan);
+        assert!(
+            script.contains("ip6 daddr @r6_10 meta mark != 0x54 drop"),
+            "{script}"
+        );
+        assert!(!script.contains("snat to"), "{script}");
     }
 }
