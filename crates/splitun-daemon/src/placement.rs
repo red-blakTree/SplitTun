@@ -48,12 +48,29 @@ fn fnv1a(kind: &[u8], pattern: &[u8]) -> u64 {
     hash
 }
 
+/// A pending app-cgroup placement prepared for one rule update. Its cgroups
+/// exist on disk, but `AppPlacement::dirs()` still returns the committed set
+/// until the stage is committed or rolled back.
+#[derive(Debug)]
+pub struct StagedPlacement {
+    id: u64,
+    dirs: BTreeMap<u32, String>,
+}
+
+impl StagedPlacement {
+    pub fn dirs(&self) -> &BTreeMap<u32, String> {
+        &self.dirs
+    }
+}
+
 /// Owns the mapping from app rule priority to its leaf cgroup and knows which
 /// cgroups could not be removed yet because they still contain processes.
 pub struct AppPlacement {
     cgroups: CgroupManager,
     /// rule priority -> leaf cgroup directory name
     dirs: BTreeMap<u32, String>,
+    staged: BTreeMap<u64, BTreeMap<u32, String>>,
+    next_stage_id: u64,
     pending_cleanup: BTreeSet<String>,
 }
 
@@ -62,6 +79,8 @@ impl AppPlacement {
         Self {
             cgroups,
             dirs: BTreeMap::new(),
+            staged: BTreeMap::new(),
+            next_stage_id: 0,
             pending_cleanup: BTreeSet::new(),
         }
     }
@@ -129,6 +148,84 @@ impl AppPlacement {
         self.retry_pending_cleanup();
         self.warn_pending(&mut warnings);
         Ok(warnings)
+    }
+
+    /// Stage the leaf cgroups for `policy` without changing the committed
+    /// mapping. Created cgroups are tracked by this stage and stay on disk
+    /// until [`commit`](Self::commit) or [`rollback`](Self::rollback).
+    pub fn prepare(&mut self, policy: &Policy) -> Result<StagedPlacement, String> {
+        self.prepare_with(policy, check_cgroup_v2)
+    }
+
+    fn prepare_with(
+        &mut self,
+        policy: &Policy,
+        check_v2: impl FnOnce() -> Result<(), String>,
+    ) -> Result<StagedPlacement, String> {
+        let names = self.names_for(policy);
+        if names.is_empty() {
+            let id = self.next_stage_id;
+            self.next_stage_id = self.next_stage_id.wrapping_add(1);
+            let dirs = BTreeMap::new();
+            self.staged.insert(id, dirs.clone());
+            return Ok(StagedPlacement { id, dirs });
+        }
+        // Fail before creating anything when the hierarchy is unavailable so
+        // the committed placement stays intact.
+        check_v2()?;
+        let mut dirs = BTreeMap::new();
+        let mut created = Vec::new();
+        for (priority, name) in &names {
+            let existed = self.cgroups.rule_cgroup_exists(name);
+            if let Err(error) = self.cgroups.create_rule_cgroup(name) {
+                tracing::warn!(cgroup = %name, "failed to create cgroup: {error}");
+                self.remove_unreferenced(created);
+                return Err(error);
+            }
+            if !existed {
+                created.push(name.clone());
+            }
+            dirs.insert(*priority, name.clone());
+        }
+        let id = self.next_stage_id;
+        self.next_stage_id = self.next_stage_id.wrapping_add(1);
+        self.staged.insert(id, dirs.clone());
+        Ok(StagedPlacement { id, dirs })
+    }
+
+    /// Make `stage` the committed placement and remove replaced cgroups that
+    /// no active stage references anymore.
+    pub fn commit(&mut self, stage: StagedPlacement) {
+        let Some(stored_dirs) = self.staged.remove(&stage.id) else {
+            return;
+        };
+        let old = std::mem::replace(&mut self.dirs, stored_dirs);
+        self.remove_unreferenced(old.into_values());
+    }
+
+    /// Discard a stage and remove cgroups created only for it and still
+    /// unreferenced. Committed cgroups and other active stages are untouched.
+    pub fn rollback(&mut self, stage: StagedPlacement) {
+        let Some(stage_dirs) = self.staged.remove(&stage.id) else {
+            return;
+        };
+        self.remove_unreferenced(stage_dirs.into_values());
+    }
+
+    /// Remove cgroups no longer referenced by the committed mapping or any
+    /// active stage. Busy or failing removals are remembered for retry.
+    fn remove_unreferenced(&mut self, names: impl IntoIterator<Item = String>) {
+        let mut keep: BTreeSet<String> = self.dirs.values().cloned().collect();
+        for dirs in self.staged.values() {
+            keep.extend(dirs.values().cloned());
+        }
+        let stale: Vec<String> = names
+            .into_iter()
+            .filter(|name| !keep.contains(name))
+            .collect();
+        let mut warnings = Vec::new();
+        self.remove_stale(&stale, &mut warnings);
+        self.retry_pending_cleanup();
     }
 
     /// Put `pid` into the cgroup of the first app rule matching `exe_path` and
@@ -275,6 +372,10 @@ impl AppPlacement {
                     self.pending_cleanup.remove(name);
                 }
                 Ok(RemoveOutcome::Busy) => {
+                    tracing::warn!(
+                        cgroup = %name,
+                        "failed to remove unused cgroup because it is still busy; will retry"
+                    );
                     self.pending_cleanup.insert(name.clone());
                 }
                 Err(error) => {
@@ -578,6 +679,172 @@ mod tests {
         assert!(root.join("keep_me").is_dir());
         assert!(root.join("busy").is_dir());
         assert!(root.is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_keeps_committed_dirs_and_creates_staged_cgroups() {
+        let root = temp_root("prepare");
+        let mut placement = AppPlacement::new(CgroupManager::with_root(root.clone()));
+        let old = Policy::new(&[app_rule("curl", RuleAction::Vpn, 10)]).unwrap();
+        let stage = placement.prepare_with(&old, || Ok(())).unwrap();
+        placement.commit(stage);
+        let committed = placement.dirs().clone();
+        let old_name = committed.get(&10).unwrap().clone();
+
+        let new = Policy::new(&[app_rule("wget", RuleAction::Vpn, 20)]).unwrap();
+        let staged = placement.prepare_with(&new, || Ok(())).unwrap();
+        assert_eq!(placement.dirs(), &committed);
+        let new_name = staged.dirs().get(&20).unwrap().clone();
+        assert_ne!(new_name, old_name);
+        assert!(root.join(&old_name).is_dir());
+        assert!(root.join(&new_name).is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_removes_only_the_staged_cgroups() {
+        let root = temp_root("rollback");
+        let mut placement = AppPlacement::new(CgroupManager::with_root(root.clone()));
+        let old = Policy::new(&[app_rule("curl", RuleAction::Vpn, 10)]).unwrap();
+        let stage = placement.prepare_with(&old, || Ok(())).unwrap();
+        placement.commit(stage);
+        let committed = placement.dirs().clone();
+        let old_name = committed.get(&10).unwrap().clone();
+
+        let first = placement
+            .prepare_with(
+                &Policy::new(&[app_rule("wget", RuleAction::Vpn, 20)]).unwrap(),
+                || Ok(()),
+            )
+            .unwrap();
+        let second = placement
+            .prepare_with(
+                &Policy::new(&[app_rule("firefox", RuleAction::Vpn, 30)]).unwrap(),
+                || Ok(()),
+            )
+            .unwrap();
+        let first_name = first.dirs().get(&20).unwrap().clone();
+        let second_name = second.dirs().get(&30).unwrap().clone();
+
+        placement.rollback(first);
+        assert!(!root.join(&first_name).exists());
+        assert!(root.join(&old_name).is_dir());
+        assert!(root.join(&second_name).is_dir());
+        assert_eq!(placement.dirs(), &committed);
+
+        placement.rollback(second);
+        assert!(!root.join(&second_name).exists());
+        assert!(root.join(&old_name).is_dir());
+        assert_eq!(placement.dirs(), &committed);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn commit_replaces_committed_dirs_and_removes_old_cgroups() {
+        let root = temp_root("commit");
+        let mut placement = AppPlacement::new(CgroupManager::with_root(root.clone()));
+        let old = Policy::new(&[app_rule("curl", RuleAction::Vpn, 10)]).unwrap();
+        let stage = placement.prepare_with(&old, || Ok(())).unwrap();
+        placement.commit(stage);
+        let old_name = placement.dirs().get(&10).unwrap().clone();
+
+        let new = Policy::new(&[app_rule("wget", RuleAction::Vpn, 20)]).unwrap();
+        let staged = placement.prepare_with(&new, || Ok(())).unwrap();
+        let new_name = staged.dirs().get(&20).unwrap().clone();
+        placement.commit(staged);
+        assert_eq!(placement.dirs().get(&20), Some(&new_name));
+        assert!(!placement.dirs().contains_key(&10));
+        assert!(!root.join(&old_name).exists());
+        assert!(root.join(&new_name).is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overlapping_stages_keep_shared_cgroups_until_the_last_resolves() {
+        let root = temp_root("overlap");
+        let mut placement = AppPlacement::new(CgroupManager::with_root(root.clone()));
+        let old = Policy::new(&[app_rule("curl", RuleAction::Vpn, 10)]).unwrap();
+        let stage = placement.prepare_with(&old, || Ok(())).unwrap();
+        placement.commit(stage);
+        let committed = placement.dirs().clone();
+        let old_name = committed.get(&10).unwrap().clone();
+
+        let wget = Policy::new(&[app_rule("wget", RuleAction::Vpn, 20)]).unwrap();
+        let wget_firefox = Policy::new(&[
+            app_rule("wget", RuleAction::Vpn, 20),
+            app_rule("firefox", RuleAction::Vpn, 30),
+        ])
+        .unwrap();
+        let first = placement.prepare_with(&wget, || Ok(())).unwrap();
+        let wget_name = first.dirs().get(&20).unwrap().clone();
+        let second = placement.prepare_with(&wget_firefox, || Ok(())).unwrap();
+        let firefox_name = second.dirs().get(&30).unwrap().clone();
+        assert_eq!(second.dirs().get(&20), Some(&wget_name));
+
+        placement.rollback(first);
+        assert!(root.join(&wget_name).is_dir());
+        assert!(root.join(&firefox_name).is_dir());
+        assert!(root.join(&old_name).is_dir());
+
+        placement.rollback(second);
+        assert!(!root.join(&wget_name).exists());
+        assert!(!root.join(&firefox_name).exists());
+        assert!(root.join(&old_name).is_dir());
+        assert_eq!(placement.dirs(), &committed);
+
+        // The same overlap resolved by committing the later stage keeps the
+        // shared cgroup as part of the new committed mapping.
+        let first = placement.prepare_with(&wget, || Ok(())).unwrap();
+        let second = placement.prepare_with(&wget_firefox, || Ok(())).unwrap();
+        placement.rollback(first);
+        assert!(root.join(&wget_name).is_dir());
+        placement.commit(second);
+        assert_eq!(placement.dirs().get(&20), Some(&wget_name));
+        assert_eq!(placement.dirs().get(&30), Some(&firefox_name));
+        assert!(root.join(&wget_name).is_dir());
+        assert!(root.join(&firefox_name).is_dir());
+        assert!(!root.join(&old_name).exists());
+
+        let empty = placement
+            .prepare_with(&Policy::default(), || Ok(()))
+            .unwrap();
+        placement.commit(empty);
+        assert!(!root.join(&wget_name).exists());
+        assert!(!root.join(&firefox_name).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_without_cgroup_v2_leaves_committed_state_unchanged() {
+        let root = temp_root("prepare-no-v2");
+        let mut placement = AppPlacement::new(CgroupManager::with_root(root.clone()));
+        let old = Policy::new(&[app_rule("curl", RuleAction::Vpn, 10)]).unwrap();
+        let stage = placement.prepare_with(&old, || Ok(())).unwrap();
+        placement.commit(stage);
+        let committed = placement.dirs().clone();
+        let old_name = committed.get(&10).unwrap().clone();
+
+        let new = Policy::new(&[app_rule("wget", RuleAction::Vpn, 20)]).unwrap();
+        let new_name = names_for_policy(&new).get(&20).unwrap().clone();
+        let error = placement
+            .prepare_with(&new, || Err("cgroup v2 unavailable".into()))
+            .unwrap_err();
+        assert!(error.contains("cgroup v2"), "{error}");
+        assert_eq!(placement.dirs(), &committed);
+        assert!(root.join(&old_name).is_dir());
+        assert!(!root.join(&new_name).exists());
+
+        let stage = placement
+            .prepare_with(&Policy::default(), || {
+                panic!("a policy without app rules must not check cgroup v2")
+            })
+            .unwrap();
+        assert!(stage.dirs().is_empty());
+        assert_eq!(placement.dirs(), &committed);
+        assert!(root.join(&old_name).is_dir());
+        placement.rollback(stage);
+        assert!(root.join(&old_name).is_dir());
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -4,11 +4,12 @@
 //! flight. Once it is idle and every request has been answered, it exits; the
 //! systemd socket stays around to start it again on the next connection.
 
+mod rule_transaction;
+
 use splitun_protocol::{
     AppInfo, ConnectionInfo, ConnectionState, DaemonState, DnsStatus, Request, Response, Rule,
     SecretString, ServerEntry, SystemInfo, validate_flatpak_id, validate_join_app,
 };
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
@@ -25,10 +26,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::api::{self, AuthContext, PeerCredentials};
 use crate::logs::LogHub;
-use crate::placement::AppPlacement;
+use crate::placement::{AppPlacement, StagedPlacement};
 use crate::policy::Policy;
 use crate::store::Store;
 use crate::vpn::{VpnEngine, VpnEvent, VpnRequest, VpnSession};
+use rule_transaction::{PrepareError, PreparedRuleUpdate, RuleApplyJob, RuleTransaction};
 
 const MAX_LINE_BYTES: usize = 64 * 1024;
 
@@ -110,20 +112,11 @@ enum Command {
         version: u64,
         rules: Vec<Rule>,
         policy: Policy,
+        stage: StagedPlacement,
         result: Result<(), String>,
         reply: oneshot::Sender<Response>,
     },
     Shutdown,
-}
-
-struct RuleApplyJob {
-    session_id: u64,
-    version: u64,
-    session: Arc<dyn VpnSession>,
-    rules: Vec<Rule>,
-    policy: Policy,
-    cgroup_dirs: BTreeMap<u32, String>,
-    reply: oneshot::Sender<Response>,
 }
 
 pub async fn run(
@@ -143,18 +136,27 @@ pub async fn run(
         let command_tx = command_tx.clone();
         tokio::spawn(async move {
             while let Some(job) = rule_apply_rx.recv().await {
-                let result = job
-                    .session
-                    .set_rules(job.policy.clone(), job.cgroup_dirs)
+                let RuleApplyJob {
+                    session_id,
+                    version,
+                    session,
+                    rules,
+                    policy,
+                    stage,
+                    reply,
+                } = job;
+                let result = session
+                    .set_rules(policy.clone(), stage.dirs().clone())
                     .await;
                 let _ = command_tx
                     .send(Command::RuleApplyFinished {
-                        session_id: job.session_id,
-                        version: job.version,
-                        rules: job.rules,
-                        policy: job.policy,
+                        session_id,
+                        version,
+                        rules,
+                        policy,
+                        stage,
                         result,
-                        reply: job.reply,
+                        reply,
                     })
                     .await;
             }
@@ -211,11 +213,13 @@ pub async fn run(
                         version,
                         rules,
                         policy,
+                        stage,
                         result,
                         reply,
                     } => {
-                        daemon
-                            .handle_rule_applied(session_id, version, rules, policy, result, reply);
+                        daemon.handle_rule_applied(
+                            session_id, version, rules, policy, stage, result, reply,
+                        );
                     }
                     Command::Shutdown => {
                         if !daemon.begin_shutdown() {
@@ -265,10 +269,7 @@ struct Daemon {
     phase: ConnectionState,
     session: Option<Arc<dyn VpnSession>>,
     session_generation: u64,
-    rules: Vec<Rule>,
-    policy: Policy,
-    rule_version: u64,
-    applied_rule_version: u64,
+    rule_tx: RuleTransaction,
     store: Store,
     placement: AppPlacement,
     connection_profile: Option<String>,
@@ -294,8 +295,9 @@ impl Daemon {
     ) -> Result<Self, String> {
         let rules = store.rules();
         let policy = Policy::new(&rules)?;
+        let rule_tx = RuleTransaction::new(rules, policy);
         let mut placement = placement;
-        if let Err(error) = placement.sync(&policy) {
+        if let Err(error) = placement.sync(rule_tx.policy()) {
             tracing::warn!("failed to prepare app cgroups: {error}");
         }
         Ok(Self {
@@ -304,10 +306,7 @@ impl Daemon {
             phase: ConnectionState::Idle,
             session: None,
             session_generation: 0,
-            rules,
-            policy,
-            rule_version: 0,
-            applied_rule_version: 0,
+            rule_tx,
             store,
             placement,
             connection_profile: None,
@@ -379,7 +378,7 @@ impl Daemon {
             Request::Disconnect { .. } => self.handle_disconnect(reply),
             Request::SetRules { rules, .. } => self.handle_set_rules(rules, reply).await,
             Request::GetRules { .. } => {
-                let _ = reply.send(Response::rules(self.rules.clone()));
+                let _ = reply.send(Response::rules(self.rule_tx.rules().to_vec()));
             }
             Request::GetProfiles { vault_key, .. } => {
                 match self.store.profiles_with_key(vault_key.expose()) {
@@ -562,7 +561,7 @@ impl Daemon {
             server_url: server_url.clone(),
             username: username.clone(),
             password,
-            policy: self.policy.clone(),
+            policy: self.rule_tx.policy().clone(),
             transport_host: server_host(&server_url),
             cgroup_dirs: self.placement.dirs().clone(),
         };
@@ -662,9 +661,10 @@ impl Daemon {
             return;
         }
         let result = match u32::try_from(peer.credentials.pid) {
-            Ok(pid) => self
-                .placement
-                .join(&self.policy, pid, &exe_path, flatpak_id.as_deref()),
+            Ok(pid) => {
+                self.placement
+                    .join(self.rule_tx.policy(), pid, &exe_path, flatpak_id.as_deref())
+            }
             Err(_) => Err("invalid peer pid".into()),
         };
         match result {
@@ -687,146 +687,132 @@ impl Daemon {
                 return;
             }
         };
-        if let Err(error) = self.placement.sync(&policy) {
-            let _ = reply.send(Response::error(format!(
-                "failed to prepare app cgroups: {error}"
-            )));
-            return;
-        }
+        let prepared =
+            match self
+                .rule_tx
+                .prepare(rules, policy, &mut self.store, &mut self.placement)
+            {
+                Ok(prepared) => prepared,
+                Err(PrepareError::Placement(error)) => {
+                    let _ = reply.send(Response::error(format!(
+                        "failed to prepare app cgroups: {error}"
+                    )));
+                    return;
+                }
+                Err(PrepareError::Store(error)) => {
+                    let _ = reply.send(Response::error(format!("failed to save rules: {error}")));
+                    return;
+                }
+            };
         let session = self.session.as_ref().map(Arc::clone);
         if let Some(session) = session {
-            let version = self.rule_version.wrapping_add(1);
-            if let Err(error) = self.store.set_rules(rules.clone()) {
-                if let Err(sync_error) = self.placement.sync(&self.policy) {
-                    tracing::warn!("failed to restore app cgroups after save error: {sync_error}");
-                }
-                let _ = reply.send(Response::error(format!("failed to save rules: {error}")));
-                return;
-            }
-            if let Some(sender) = self.rule_apply_tx.as_ref() {
+            let PreparedRuleUpdate {
+                version,
+                rules,
+                policy,
+                stage,
+            } = prepared;
+            if let Some(sender) = self.rule_apply_tx.clone() {
                 let job = RuleApplyJob {
                     session_id: self.session_generation,
                     version,
                     session,
                     rules,
                     policy,
-                    cgroup_dirs: self.placement.dirs().clone(),
+                    stage,
                     reply,
                 };
                 if let Err(error) = sender.send(job) {
                     let job = error.0;
-                    if let Err(restore_error) = self.store.set_rules(self.rules.clone()) {
-                        tracing::warn!(
-                            "failed to restore saved rules after queue error: {restore_error}"
-                        );
-                    }
-                    if let Err(sync_error) = self.placement.sync(&self.policy) {
-                        tracing::warn!(
-                            "failed to restore app cgroups after queue error: {sync_error}"
-                        );
-                    }
+                    self.rule_tx.rollback_unsubmitted(
+                        job.stage,
+                        &mut self.store,
+                        &mut self.placement,
+                    );
                     let _ = job
                         .reply
                         .send(Response::error("rule apply worker is not available"));
                 } else {
-                    self.rule_version = version;
+                    self.rule_tx.accept_queued(version);
                 }
                 return;
             }
-            self.rule_version = version;
+            self.rule_tx.accept_queued(version);
             let result = session
-                .set_rules(policy.clone(), self.placement.dirs().clone())
+                .set_rules(policy.clone(), stage.dirs().clone())
                 .await;
             self.handle_rule_applied(
                 self.session_generation,
                 version,
                 rules,
                 policy,
+                stage,
                 result,
                 reply,
             );
             return;
         }
-        let version = self.rule_version.wrapping_add(1);
-        match self.store.set_rules(rules.clone()) {
-            Ok(()) => {
-                self.policy = policy;
-                self.rules = rules;
-                self.rule_version = version;
-                self.applied_rule_version = version;
-                let _ = reply.send(Response::ok());
-            }
-            Err(error) => {
-                if let Err(sync_error) = self.placement.sync(&self.policy) {
-                    tracing::warn!("failed to restore app cgroups after save error: {sync_error}");
-                }
-                let _ = reply.send(Response::error(format!("failed to save rules: {error}")));
-            }
-        }
+        self.rule_tx.commit_idle(prepared, &mut self.placement);
+        let _ = reply.send(Response::ok());
     }
 
+    // The callback carries the whole applied generation plus the requester reply.
+    #[allow(clippy::too_many_arguments)]
     fn handle_rule_applied(
         &mut self,
         session_id: u64,
         version: u64,
         rules: Vec<Rule>,
         policy: Policy,
+        stage: StagedPlacement,
         result: Result<(), String>,
         reply: oneshot::Sender<Response>,
     ) {
         match result {
             Ok(()) => {
-                if version >= self.applied_rule_version {
-                    self.policy = policy;
-                    self.rules = rules;
-                    self.applied_rule_version = version;
-                    // The new rules were persisted before the apply started. Write
-                    // them back on success so a later snapshot cannot leave the
-                    // store behind the running state. Only the latest requested
-                    // update may write; an older success must not clobber a newer
-                    // update that is still queued.
-                    if version == self.rule_version
-                        && let Err(error) = self.store.set_rules(self.rules.clone())
-                    {
-                        tracing::warn!("failed to persist rules after apply: {error}");
-                    }
-                }
+                self.rule_tx.commit_applied(
+                    version,
+                    rules,
+                    policy,
+                    stage,
+                    &mut self.store,
+                    &mut self.placement,
+                );
                 if session_id != self.session_generation
-                    && version == self.rule_version
+                    && version == self.rule_tx.rule_version()
                     && let (Some(session), Some(sender)) = (
                         self.session.as_ref().map(Arc::clone),
-                        self.rule_apply_tx.as_ref(),
+                        self.rule_apply_tx.clone(),
                     )
                 {
-                    let (reply_tx, _reply_rx) = oneshot::channel();
-                    let _ = sender.send(RuleApplyJob {
-                        session_id: self.session_generation,
-                        version: self.rule_version,
-                        session,
-                        rules: self.rules.clone(),
-                        policy: self.policy.clone(),
-                        cgroup_dirs: self.placement.dirs().clone(),
-                        reply: reply_tx,
-                    });
+                    match self.placement.prepare(self.rule_tx.policy()) {
+                        Ok(stage) => {
+                            let (reply_tx, _reply_rx) = oneshot::channel();
+                            let job = RuleApplyJob {
+                                session_id: self.session_generation,
+                                version: self.rule_tx.rule_version(),
+                                session,
+                                rules: self.rule_tx.rules().to_vec(),
+                                policy: self.rule_tx.policy().clone(),
+                                stage,
+                                reply: reply_tx,
+                            };
+                            if let Err(error) = sender.send(job) {
+                                self.placement.rollback(error.0.stage);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                "failed to prepare app cgroups for rule reapply: {error}"
+                            );
+                        }
+                    }
                 }
                 let _ = reply.send(Response::ok());
             }
             Err(error) => {
-                // Roll back the pre-written snapshot only while this update is
-                // still the latest requested one. A newer update owns the store
-                // and must not be reverted by this older job's failure.
-                if version == self.rule_version
-                    && let Err(restore_error) = self.store.set_rules(self.rules.clone())
-                {
-                    tracing::warn!(
-                        "failed to restore saved rules after apply error: {restore_error}"
-                    );
-                }
-                if version == self.rule_version
-                    && let Err(sync_error) = self.placement.sync(&self.policy)
-                {
-                    tracing::warn!("failed to restore app cgroups after apply error: {sync_error}");
-                }
+                self.rule_tx
+                    .rollback_failed(version, stage, &mut self.store, &mut self.placement);
                 let _ = reply.send(Response::error(format!("failed to apply rules: {error}")));
             }
         }
@@ -1514,6 +1500,7 @@ fn spawn_signal_task(command_tx: mpsc::Sender<Command>) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::future::Future;
     use std::path::{Path, PathBuf};
     use std::pin::Pin;
@@ -2262,6 +2249,300 @@ mod tests {
         let entries: Vec<_> = std::fs::read_dir(&root).unwrap().collect();
         assert_eq!(entries.len(), 1);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pending_rule_update_keeps_committed_placement_and_policy() {
+        let root = temp_cgroup_root("pending-rule");
+        let dir = temp_state_dir("pending-rule");
+        let old_rule = Rule {
+            match_rule: RuleMatch::App {
+                pattern: "curl".into(),
+            },
+            action: RuleAction::Vpn,
+            priority: 10,
+            enabled: true,
+        };
+        let new_rule = Rule {
+            match_rule: RuleMatch::App {
+                pattern: "wget".into(),
+            },
+            action: RuleAction::Vpn,
+            priority: 10,
+            enabled: true,
+        };
+        let mut store = Store::open(&dir).unwrap();
+        store.set_rules(vec![old_rule.clone()]).unwrap();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut daemon = Daemon::new(
+            Arc::new(FakeEngine {
+                mode: FakeStart::Connected,
+                reject_rules: false,
+                shutdown_failures: 0,
+            }),
+            event_tx.clone(),
+            store,
+            AppPlacement::new(CgroupManager::with_root(root.clone())),
+        )
+        .unwrap();
+        daemon.session = Some(Arc::new(FakeSession {
+            events: event_tx,
+            reject_rules: false,
+            shutdown_failures: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }));
+        let (rule_tx, mut rule_rx) = mpsc::unbounded_channel();
+        daemon.rule_apply_tx = Some(rule_tx);
+
+        let old_dirs = daemon.placement.dirs().clone();
+        let old_name = old_dirs.get(&10).unwrap().clone();
+        assert_eq!(
+            daemon.rule_tx.policy().match_app("/usr/bin/curl", None),
+            Some((10, RuleAction::Vpn))
+        );
+        assert_eq!(
+            daemon.rule_tx.policy().match_app("/usr/bin/wget", None),
+            None
+        );
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        daemon
+            .handle_request(
+                Ok(Request::SetRules {
+                    protocol_version: 1,
+                    rules: vec![new_rule.clone()],
+                }),
+                self_peer(),
+                reply_tx,
+            )
+            .await;
+        let job = tokio::time::timeout(Duration::from_secs(2), rule_rx.recv())
+            .await
+            .expect("rule apply job should be queued")
+            .expect("rule apply job");
+        let new_name = job.stage.dirs().get(&10).unwrap().clone();
+        assert_ne!(new_name, old_name);
+        assert!(root.join(&new_name).is_dir());
+        assert!(root.join(&old_name).is_dir());
+        // While the update is pending, committed placement and policy stay on
+        // the old generation, even though the store already holds the new one.
+        assert_eq!(daemon.placement.dirs(), &old_dirs);
+        assert_eq!(
+            daemon.rule_tx.policy().match_app("/usr/bin/curl", None),
+            Some((10, RuleAction::Vpn))
+        );
+        assert_eq!(
+            daemon.rule_tx.policy().match_app("/usr/bin/wget", None),
+            None
+        );
+        let persisted = daemon.store.rules();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].match_rule, new_rule.match_rule);
+
+        // Failure rolls store, policy and placement back to the old generation
+        // and removes the staged cgroup.
+        let RuleApplyJob {
+            session_id,
+            version,
+            session: _,
+            rules,
+            policy,
+            stage,
+            reply,
+        } = job;
+        daemon.handle_rule_applied(
+            session_id,
+            version,
+            rules,
+            policy,
+            stage,
+            Err("session rejected update".into()),
+            reply,
+        );
+        assert!(matches!(reply_rx.await.unwrap(), Response::Error { .. }));
+        assert_eq!(daemon.placement.dirs(), &old_dirs);
+        assert_eq!(
+            daemon.rule_tx.policy().match_app("/usr/bin/curl", None),
+            Some((10, RuleAction::Vpn))
+        );
+        assert_eq!(
+            daemon.rule_tx.policy().match_app("/usr/bin/wget", None),
+            None
+        );
+        let restored = daemon.store.rules();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].match_rule, old_rule.match_rule);
+        assert!(!root.join(&new_name).exists());
+        assert!(root.join(&old_name).is_dir());
+
+        // A successful update commits policy, rules and placement together.
+        let (reply_tx, reply_rx) = oneshot::channel();
+        daemon
+            .handle_request(
+                Ok(Request::SetRules {
+                    protocol_version: 1,
+                    rules: vec![new_rule.clone()],
+                }),
+                self_peer(),
+                reply_tx,
+            )
+            .await;
+        let job = tokio::time::timeout(Duration::from_secs(2), rule_rx.recv())
+            .await
+            .expect("second rule apply job should be queued")
+            .expect("second rule apply job");
+        let RuleApplyJob {
+            session_id,
+            version,
+            session: _,
+            rules,
+            policy,
+            stage,
+            reply,
+        } = job;
+        daemon.handle_rule_applied(session_id, version, rules, policy, stage, Ok(()), reply);
+        assert_eq!(reply_rx.await.unwrap(), Response::ok());
+        assert_eq!(
+            daemon.rule_tx.policy().match_app("/usr/bin/wget", None),
+            Some((10, RuleAction::Vpn))
+        );
+        assert_eq!(
+            daemon.rule_tx.policy().match_app("/usr/bin/curl", None),
+            None
+        );
+        assert_eq!(daemon.placement.dirs().get(&10), Some(&new_name));
+        assert!(!root.join(&old_name).exists());
+        assert!(root.join(&new_name).is_dir());
+        let persisted = daemon.store.rules();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].match_rule, new_rule.match_rule);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn join_app_follows_committed_policy_while_update_is_pending() {
+        let root = temp_cgroup_root("join-pending-rule");
+        let dir = temp_state_dir("join-pending-rule");
+        let old_rule = Rule {
+            match_rule: RuleMatch::App {
+                pattern: "curl".into(),
+            },
+            action: RuleAction::Vpn,
+            priority: 10,
+            enabled: true,
+        };
+        let new_rule = Rule {
+            match_rule: RuleMatch::App {
+                pattern: "curl".into(),
+            },
+            action: RuleAction::Direct,
+            priority: 10,
+            enabled: true,
+        };
+        let mut store = Store::open(&dir).unwrap();
+        store.set_rules(vec![old_rule]).unwrap();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut daemon = Daemon::new(
+            Arc::new(FakeEngine {
+                mode: FakeStart::Connected,
+                reject_rules: false,
+                shutdown_failures: 0,
+            }),
+            event_tx.clone(),
+            store,
+            AppPlacement::new(CgroupManager::with_root(root.clone())),
+        )
+        .unwrap();
+        daemon.session = Some(Arc::new(FakeSession {
+            events: event_tx,
+            reject_rules: false,
+            shutdown_failures: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }));
+        let (rule_tx, mut rule_rx) = mpsc::unbounded_channel();
+        daemon.rule_apply_tx = Some(rule_tx);
+
+        let (join_reply, join_rx) = oneshot::channel();
+        daemon
+            .handle_request(
+                Ok(Request::JoinApp {
+                    protocol_version: 1,
+                    exe_path: "/usr/bin/curl".into(),
+                    flatpak_id: None,
+                }),
+                self_peer(),
+                join_reply,
+            )
+            .await;
+        assert_eq!(
+            join_rx.await.unwrap(),
+            Response::app_route(Some(RuleAction::Vpn))
+        );
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        daemon
+            .handle_request(
+                Ok(Request::SetRules {
+                    protocol_version: 1,
+                    rules: vec![new_rule],
+                }),
+                self_peer(),
+                reply_tx,
+            )
+            .await;
+        let job = tokio::time::timeout(Duration::from_secs(2), rule_rx.recv())
+            .await
+            .expect("rule apply job should be queued")
+            .expect("rule apply job");
+
+        let (join_reply, join_rx) = oneshot::channel();
+        daemon
+            .handle_request(
+                Ok(Request::JoinApp {
+                    protocol_version: 1,
+                    exe_path: "/usr/bin/curl".into(),
+                    flatpak_id: None,
+                }),
+                self_peer(),
+                join_reply,
+            )
+            .await;
+        assert_eq!(
+            join_rx.await.unwrap(),
+            Response::app_route(Some(RuleAction::Vpn))
+        );
+
+        let RuleApplyJob {
+            session_id,
+            version,
+            session: _,
+            rules,
+            policy,
+            stage,
+            reply,
+        } = job;
+        daemon.handle_rule_applied(session_id, version, rules, policy, stage, Ok(()), reply);
+        assert_eq!(reply_rx.await.unwrap(), Response::ok());
+
+        let (join_reply, join_rx) = oneshot::channel();
+        daemon
+            .handle_request(
+                Ok(Request::JoinApp {
+                    protocol_version: 1,
+                    exe_path: "/usr/bin/curl".into(),
+                    flatpak_id: None,
+                }),
+                self_peer(),
+                join_reply,
+            )
+            .await;
+        assert_eq!(
+            join_rx.await.unwrap(),
+            Response::app_route(Some(RuleAction::Direct))
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
