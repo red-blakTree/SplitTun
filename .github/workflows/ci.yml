@@ -41,24 +41,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: "12.18.0"
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "26"
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
+      - uses: oven-sh/setup-bun@v2
 
       - name: Install dependencies
         working-directory: web
-        run: pnpm install --frozen-lockfile
+        run: bun install --frozen-lockfile
 
       - name: Type
         working-directory: web
-        run: pnpm check
+        run: bun run check
 
       - name: Build
         working-directory: web
-        run: pnpm build
+        run: bun run build

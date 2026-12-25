@@ -209,7 +209,7 @@ priority 排序显示，并提供上移/下移（交换相邻 priority）。
 
 ## 前端页面要求
 
-`web/` 使用 Svelte 5 + Vite + TypeScript，`pnpm build` 产物输出到
+`web/` 使用 Svelte 5 + Vite + TypeScript，`bun run build` 产物输出到
 `web/dist`，由 `splitun-web` 通过 rust-embed 内嵌；不得引用任何外网资源
 （字体、CDN、图标库）。需要以下页面（侧边导航切换，响应式，支持
 `prefers-color-scheme` 深浅色）：

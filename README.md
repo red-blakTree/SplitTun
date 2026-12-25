@@ -48,7 +48,7 @@ SplitTun 是面向 Linux 的 OpenConnect（AnyConnect 兼容）客户端。它�
 - 运行 daemon 需要 root（或 `CAP_NET_ADMIN`、`CAP_NET_BIND_SERVICE`），并能写入 `/etc/resolv.conf`、`/run/splitun`、`/var/lib/splitun`。
 - 需要 `/dev/net/tun`、`nft`（nftables >= 1.0.7，支持 `destroy` 命令）、内核策略路由能力，以及运行时 `libopenconnect`。
 - 使用应用规则还需要 cgroup v2 挂载在 `/sys/fs/cgroup`、可写 `/sys/fs/cgroup/splitun`（`splitun.service` 启动前会自动创建该目录），以及内核 nftables 的 `socket cgroupv2` 支持；Flatpak 应用规则还需要 `bwrap`（bubblewrap）。
-- 从源码构建需要 stable Rust（edition 2024）、C 编译器、`pkg-config`、libopenconnect 开发文件和 libclang；只有修改前端时才需要 Node.js 与 pnpm。
+- 从源码构建需要 stable Rust（edition 2024）、C 编译器、`pkg-config`、libopenconnect 开发文件和 libclang；只有修改前端时才需要 Bun。
 
 ## 安装
 
@@ -90,13 +90,13 @@ sudo zypper install --no-recommends openconnect-devel clang-devel pkg-config gcc
 sudo apt-get install --no-install-recommends build-essential pkg-config libopenconnect-dev clang libclang-dev
 ```
 
-同时需要 stable Rust 工具链。前端构建产物 `web/dist` 已随仓库提供；不修改前端时可跳过 Node.js。
+同时需要 stable Rust 工具链。前端构建产物 `web/dist` 已随仓库提供；不修改前端时可跳过 Bun。
 
 ```bash
 cargo build --release --locked
 
 # 仅在修改前端后执行
-(cd web && pnpm install --frozen-lockfile && pnpm check && pnpm build)
+(cd web && bun install --frozen-lockfile && bun run check && bun run build)
 ```
 
 安装到 systemd 环境：
@@ -224,10 +224,10 @@ Flatpak 规则示例：`{"match":{"type":"flatpak","pattern":"org.mozilla.firefo
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-targets --all-features
-cd web && pnpm check && pnpm build
+cd web && bun install --frozen-lockfile && bun run check && bun run build
 ```
 
-- CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）在 push 和 PR 时执行上述 Rust 与前端检查（前端包含 `pnpm build`）。
+- CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）在 push 和 PR 时执行上述 Rust 与前端检查（前端包含 `bun run build`）。
 - RPM 工作流（[.github/workflows/rpm.yml](.github/workflows/rpm.yml)）在 Ubuntu runner 上使用 `rpmbuild` 构建 RPM；`Cargo.toml`、spec 版本与 `v*` tag（如有）必须一致。
 - `rust-toolchain.toml` 固定使用 stable 工具链。
 - `web/dist` 已随仓库提供并由 `splitun-web` 通过 `rust-embed` 内嵌；修改前端后必须重新构建并提交 `web/dist`。
