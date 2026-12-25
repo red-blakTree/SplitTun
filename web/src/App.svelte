@@ -491,7 +491,7 @@
 <style>
   .shell {
     display: grid;
-    grid-template-columns: 248px minmax(0, 1fr);
+    grid-template-columns: 224px minmax(0, 1fr);
     min-height: 100vh;
   }
 
@@ -503,7 +503,7 @@
     flex-direction: column;
     gap: 24px;
     padding: 20px 14px 18px;
-    background: var(--surface);
+    background: transparent;
     border-right: 1px solid var(--border);
     overflow-y: auto;
   }
@@ -639,9 +639,7 @@
     align-items: center;
     justify-content: center;
     padding: 24px;
-    background:
-      radial-gradient(circle at 20% 15%, var(--auth-glow) 0, transparent 42%),
-      var(--bg);
+    background: var(--bg);
   }
 
   .auth-card {
@@ -651,7 +649,6 @@
     flex-direction: column;
     gap: 16px;
     padding: 28px;
-    box-shadow: var(--shadow-lg);
   }
 
   .auth-brand {

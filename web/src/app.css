@@ -9,50 +9,48 @@
     ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono',
     'Noto Sans Mono CJK SC', monospace;
 
-  /* 颜色 tokens 用 light-dark() 定义两套值；实际取哪一套由 color-scheme 决定，
-     并可通过 html[data-theme] 强制（手动深浅色切换，见 lib/theme.svelte.ts）。 */
-  --bg: light-dark(#f2f5fa, #0d121a);
-  --surface: light-dark(#ffffff, #151c26);
-  --surface-2: light-dark(#f7f9fc, #1a2330);
-  --surface-3: light-dark(#eef2f8, #202b3a);
-  --border: light-dark(#e2e8f0, #263244);
-  --border-strong: light-dark(#c8d2e0, #37475d);
-  --text: light-dark(#172033, #e7edf5);
-  --text-secondary: light-dark(#4a5a72, #a8b5c7);
-  --text-muted: light-dark(#5b687c, #7f8ea3);
+  /* Catppuccin Latte（浅色）/ Frappé（深色）。tokens 用 light-dark() 定义两套值；
+     实际取哪一套由 color-scheme 决定，并可通过 html[data-theme] 强制
+     （手动深浅色切换，见 lib/theme.svelte.ts）。 */
+  --bg: light-dark(#e6e9ef, #292c3c); /* mantle */
+  --surface: light-dark(#eff1f5, #303446); /* base */
+  --surface-2: light-dark(#dce0e8, #414559); /* crust / surface0 */
+  --surface-3: light-dark(#ccd0da, #51576d); /* surface0 / surface1 */
+  --border: light-dark(#dce0e8, #414559);
+  --border-strong: light-dark(#ccd0da, #51576d);
+  --text: light-dark(#4c4f69, #c6d0f5);
+  --text-secondary: light-dark(#5c5f77, #b5bfe2);
+  --text-muted: light-dark(#6c6f85, #a5adce);
 
-  --primary: light-dark(#3b5bdb, #8aa4ff);
-  --primary-hover: light-dark(#2f4bc4, #a3b8ff);
-  --primary-2: light-dark(#6d8bff, #a5b8ff);
-  --primary-soft: light-dark(#e9eeff, rgba(138, 164, 255, 0.16));
-  --primary-glow: light-dark(rgba(59, 91, 219, 0.24), rgba(138, 164, 255, 0.18));
-  --on-primary: light-dark(#ffffff, #0b1220);
+  --primary: light-dark(#8839ef, #ca9ee6); /* mauve */
+  --primary-hover: light-dark(#7287fd, #babbf1); /* lavender */
+  --primary-soft: light-dark(rgba(136, 57, 239, 0.1), rgba(202, 158, 230, 0.15));
+  --on-primary: light-dark(#eff1f5, #232634);
 
-  --success: light-dark(#15803d, #5fd38d);
-  --success-soft: light-dark(#e7f6ed, rgba(95, 211, 141, 0.14));
-  --success-border: light-dark(#b5e0c4, rgba(95, 211, 141, 0.4));
-  --warning: light-dark(#a45a09, #f0b866);
-  --warning-soft: light-dark(#fdf3e2, rgba(240, 184, 102, 0.13));
-  --warning-border: light-dark(#f2d7a8, rgba(240, 184, 102, 0.4));
-  --danger: light-dark(#c53030, #ff8585);
-  --danger-hover: light-dark(#a82424, #ffa0a0);
-  --danger-soft: light-dark(#fdecec, rgba(255, 133, 133, 0.13));
-  --danger-border: light-dark(#f3c2c2, rgba(255, 133, 133, 0.4));
-  --info: light-dark(#2563eb, #8ab4ff);
-  --info-soft: light-dark(#e8f0fe, rgba(138, 180, 255, 0.14));
-  --info-border: light-dark(#c3d8fb, rgba(138, 180, 255, 0.4));
-  --on-danger: light-dark(#ffffff, #0b1220);
+  --success: light-dark(#40a02b, #a6d189);
+  --success-soft: light-dark(rgba(64, 160, 43, 0.12), rgba(166, 209, 137, 0.14));
+  --success-border: light-dark(rgba(64, 160, 43, 0.45), rgba(166, 209, 137, 0.4));
+  --warning: light-dark(#df8e1d, #e5c890);
+  --warning-soft: light-dark(rgba(223, 142, 29, 0.12), rgba(229, 200, 144, 0.13));
+  --warning-border: light-dark(rgba(223, 142, 29, 0.45), rgba(229, 200, 144, 0.4));
+  --danger: light-dark(#d20f39, #e78284);
+  --danger-hover: light-dark(#e64553, #ea999c);
+  --danger-soft: light-dark(rgba(210, 15, 57, 0.1), rgba(231, 130, 132, 0.13));
+  --danger-border: light-dark(rgba(210, 15, 57, 0.45), rgba(231, 130, 132, 0.4));
+  --info: light-dark(#209fb5, #85c1dc);
+  --info-soft: light-dark(rgba(32, 159, 181, 0.12), rgba(133, 193, 220, 0.14));
+  --info-border: light-dark(rgba(32, 159, 181, 0.45), rgba(133, 193, 220, 0.4));
+  --on-danger: light-dark(#eff1f5, #232634);
 
-  --focus-ring: light-dark(rgba(59, 91, 219, 0.2), rgba(138, 164, 255, 0.28));
+  --focus-ring: light-dark(rgba(136, 57, 239, 0.22), rgba(202, 158, 230, 0.3));
 
-  /* 阴影/遮罩不是单色，无法用 light-dark()，深色值在下方按主题来源覆盖。 */
-  --shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px rgba(15, 23, 42, 0.04);
-  --shadow-lg: 0 24px 70px rgba(15, 23, 42, 0.2);
-  --auth-glow: rgba(109, 139, 255, 0.16);
-  --backdrop: rgba(15, 23, 42, 0.46);
+  /* 扁平简约：卡片只用 hairline 边框，仅对话框等浮层保留一层轻阴影。
+     阴影值无法放进 light-dark()，深色值在下方按主题来源覆盖。 */
+  --shadow-lg: 0 12px 32px rgba(76, 79, 105, 0.16);
+  --backdrop: light-dark(rgba(76, 79, 105, 0.4), rgba(35, 38, 52, 0.68));
 
-  --radius: 12px;
-  --radius-sm: 8px;
+  --radius: 10px;
+  --radius-sm: 6px;
 }
 
 /* 手动选择浅色。 */
@@ -72,21 +70,15 @@
   }
 }
 
-/* 跟随系统深色（未手动指定时）的非单色变量。 */
+/* 浮层阴影（非单色，无法用 light-dark()）。 */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) {
-    --shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 10px 30px rgba(0, 0, 0, 0.22);
-    --shadow-lg: 0 24px 70px rgba(0, 0, 0, 0.55);
-    --auth-glow: rgba(109, 139, 255, 0.12);
-    --backdrop: rgba(3, 7, 12, 0.68);
+    --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.45);
   }
 }
 
 :root[data-theme='dark'] {
-  --shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 10px 30px rgba(0, 0, 0, 0.22);
-  --shadow-lg: 0 24px 70px rgba(0, 0, 0, 0.55);
-  --auth-glow: rgba(109, 139, 255, 0.12);
-  --backdrop: rgba(3, 7, 12, 0.68);
+  --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.45);
 }
 
 *,
@@ -215,7 +207,6 @@ code,
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface);
-  box-shadow: var(--shadow);
 }
 
 .card-header {
@@ -476,7 +467,6 @@ code,
   height: 16px;
   border-radius: 50%;
   background: #ffffff;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
   transition: transform 0.15s ease;
 }
 
@@ -692,9 +682,10 @@ code,
   padding: 9px 12px;
   border-bottom: 1px solid var(--border);
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
   text-align: left;
   white-space: nowrap;
 }
@@ -740,7 +731,7 @@ dialog.modal {
   padding: 0;
   overflow: hidden;
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: var(--radius);
   background: var(--surface);
   color: var(--text);
   box-shadow: var(--shadow-lg);
@@ -839,10 +830,9 @@ dialog.modal[open] {
   width: 36px;
   height: 36px;
   flex-shrink: 0;
-  border-radius: 10px;
-  background: linear-gradient(135deg, var(--primary), var(--primary-2));
+  border-radius: var(--radius-sm);
+  background: var(--primary);
   color: var(--on-primary);
-  box-shadow: 0 2px 10px var(--primary-glow);
 }
 
 /* ---- Vault 面板 ---- */
@@ -1014,7 +1004,6 @@ dialog.modal[open] {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
   background: var(--surface);
-  box-shadow: var(--shadow);
 }
 
 .toast-success {
