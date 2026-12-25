@@ -18,11 +18,13 @@
     type ServerEntry,
   } from '../lib/api';
   import ConfirmDialog from '../lib/ConfirmDialog.svelte';
+  import { ConfirmController } from '../lib/confirm.svelte';
   import { connectionStore } from '../lib/connection.svelte';
-  import { friendlyErrorMessage } from '../lib/errors';
-  import { connectionStateLabel } from '../lib/format';
+  import { friendlyErrorMessage, isDisconnectCancellation } from '../lib/errors';
+  import { connectionStateLabel, connectionToneClass, stateBadgeClass } from '../lib/format';
   import Icon from '../lib/Icon.svelte';
   import Modal from '../lib/Modal.svelte';
+  import { toast } from '../lib/toast.svelte';
   import { vault } from '../lib/vault.svelte';
   import VaultPanel from '../lib/VaultPanel.svelte';
 
@@ -39,14 +41,27 @@
   let profiles = $state<Profile[]>([]);
   let profilesLoaded = $state(false);
   let profilesError = $state<string | null>(null);
+  // 表格关键词过滤：匹配名称、ID 与服务器地址（Profile 上有 server_url 字段）。
+  let profileSearch = $state('');
+  const filteredProfiles = $derived.by(() => {
+    const keyword = profileSearch.trim().toLowerCase();
+    if (!keyword) {
+      return profiles;
+    }
+    return profiles.filter(
+      (profile) =>
+        profile.name.toLowerCase().includes(keyword) ||
+        profile.id.toLowerCase().includes(keyword) ||
+        profile.server_url.toLowerCase().includes(keyword),
+    );
+  });
   let initialized = $state(false);
   let loading = $state(false);
   let servers = $state<ServerEntry[]>([]);
   let serversLoaded = $state(false);
   let serversError = $state<string | null>(null);
 
-  let error = $state<string | null>(null);
-  let notice = $state<string | null>(null);
+  // 操作结果（连接/断开/保存/删除等）统一走 toast；页面内只保留持续性数据加载错误。
 
   let formOpen = $state(false);
   let editingProfile = $state<Profile | null>(null);
@@ -68,6 +83,7 @@
   let connectingProfileId = $state<string | null>(null);
 
   let disconnecting = $state(false);
+  const disconnectConfirm = new ConfirmController();
 
   let pendingDelete = $state<Profile | null>(null);
   let deleting = $state(false);
@@ -146,39 +162,6 @@
     return '此 profile 尚未保存密码；请输入本次连接密码，或先编辑 profile 保存密码。';
   });
 
-  function stateBadgeClass(current: ConnectionState | null): string {
-    switch (current) {
-      case 'connected':
-        return 'badge-success';
-      case 'connecting':
-      case 'reconnecting':
-        return 'badge-info';
-      case 'disconnecting':
-        return 'badge-warning';
-      default:
-        return 'badge-neutral';
-    }
-  }
-
-  function connectionIconClass(current: ConnectionState | null): string {
-    switch (current) {
-      case 'connected':
-        return 'connected';
-      case 'connecting':
-      case 'reconnecting':
-        return 'busy';
-      case 'disconnecting':
-        return 'warn';
-      default:
-        return '';
-    }
-  }
-
-  function isDisconnectCancellation(err: unknown): boolean {
-    const message = err instanceof Error ? err.message : String(err);
-    return /connection cancelled by disconnect request/i.test(message);
-  }
-
   async function loadServers() {
     serversError = null;
     try {
@@ -196,8 +179,6 @@
     }
     loading = true;
     profilesError = null;
-    error = null;
-    notice = null;
     try {
       const [profilesResult, , serversResult] = await Promise.allSettled([
         getProfiles(),
@@ -260,8 +241,6 @@
     connectTarget = null;
     connectPassword = '';
     connectError = null;
-    error = null;
-    notice = null;
     connectInFlight = true;
     connectingProfileId = target.id;
     const profileName = target.name;
@@ -269,14 +248,14 @@
     void (async () => {
       try {
         await connectProfile(target.id, password || undefined);
-        notice = `已连接：${profileName}`;
+        toast.success(`已连接：${profileName}`);
         await loadServers();
       } catch (err) {
         if (isDisconnectCancellation(err)) {
           // 用户主动断开导致的取消不是故障。
-          notice = '连接已取消。';
+          toast.info('连接已取消。');
         } else {
-          error = friendlyErrorMessage(err);
+          toast.error(friendlyErrorMessage(err));
           if (err instanceof ApiError && err.status === 409) {
             void vault.refresh().catch(() => {});
           }
@@ -290,7 +269,8 @@
     })();
   }
 
-  async function handleDisconnect() {
+  /** 打开断开确认框；确认后执行 performDisconnect。 */
+  function handleDisconnect() {
     if (
       disconnecting ||
       profileBusy ||
@@ -300,17 +280,34 @@
     ) {
       return;
     }
+    const connecting = effectiveState === 'connecting';
+    disconnectConfirm.confirm(
+      {
+        title: connecting ? '取消连接' : '断开连接',
+        message: connecting
+          ? '确定取消正在建立的连接吗？'
+          : currentProfile
+            ? `确定断开当前连接吗？当前 profile：${currentProfile.name}。`
+            : '确定断开当前连接吗？',
+        confirmLabel: connecting ? '取消连接' : '断开连接',
+      },
+      async () => {
+        await performDisconnect();
+      },
+    );
+  }
+
+  /** 实际断开动作：失败时抛出，由确认框把错误留在框内供重试。 */
+  async function performDisconnect() {
     disconnecting = true;
-    error = null;
-    notice = null;
     try {
       await disconnect();
-      notice = '已断开连接。';
+      toast.success('已断开连接。');
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         void vault.refresh().catch(() => {});
       }
-      error = friendlyErrorMessage(err);
+      throw err;
     } finally {
       try {
         await connectionStore.refresh();
@@ -391,8 +388,6 @@
       return;
     }
     formError = null;
-    error = null;
-    notice = null;
 
     const name = form.name.trim();
     const serverUrl = form.server_url.trim();
@@ -466,9 +461,9 @@
         profiles = profiles.map((item) =>
           item.id === saved.id ? { ...item, has_saved_password: true } : item,
         );
-        notice = 'profile 已保存，密码已加密保存到 daemon。';
+        toast.success('profile 已保存，密码已加密保存到 daemon。');
       } catch (err) {
-        notice = 'profile 已保存；密码未保存。';
+        // profile 已保存但密码未保存：只留弹窗内一条一致的可操作提示，方便直接重试保存密码。
         formError = `profile 已保存，但密码保存失败：${friendlyErrorMessage(err)} 已填写的 profile 与密码输入会保留，请重试。`;
         if (err instanceof ApiError && err.status === 409) {
           void vault.refresh().catch(() => {});
@@ -478,9 +473,9 @@
       }
     } else if (typedPassword) {
       // 未开启“记住密码”时绝不提交密码，仅给出明确提示。
-      notice = 'profile 已保存；未开启“记住密码”，密码未提交或保存。';
+      toast.info('profile 已保存；未开启“记住密码”，密码未提交或保存。');
     } else {
-      notice = 'profile 已保存。';
+      toast.success('profile 已保存。');
     }
 
     formOpen = false;
@@ -520,15 +515,13 @@
     const target = pendingPasswordDelete;
     deletingPassword = true;
     deletePasswordError = null;
-    error = null;
-    notice = null;
     try {
       await deleteProfilePassword(target.id);
       profiles = profiles.map((item) =>
         item.id === target.id ? { ...item, has_saved_password: false } : item,
       );
       pendingPasswordDelete = null;
-      notice = `已删除 profile“${target.name}”的已保存密码。`;
+      toast.success(`已删除 profile“${target.name}”的已保存密码。`);
       void vault.refresh().catch(() => {});
     } catch (err) {
       deletePasswordError = friendlyErrorMessage(err);
@@ -552,13 +545,11 @@
     const target = pendingDelete;
     deleting = true;
     deleteError = null;
-    error = null;
-    notice = null;
     try {
       await deleteProfile(target.id);
       profiles = profiles.filter((item) => item.id !== target.id);
       pendingDelete = null;
-      notice = `已删除 profile：${target.name}`;
+      toast.success(`已删除 profile：${target.name}`);
       void connectionStore.refresh().catch(() => {});
     } catch (err) {
       deleteError = friendlyErrorMessage(err);
@@ -603,19 +594,6 @@
     </div>
   </header>
 
-  {#if error}
-    <div class="banner banner-error" role="alert">
-      <span class="banner-icon"><Icon name="alert" size={16} /></span>
-      <span class="banner-text">{error}</span>
-    </div>
-  {/if}
-  {#if notice}
-    <div class="banner banner-success" role="status">
-      <span class="banner-icon"><Icon name="check" size={16} /></span>
-      <span class="banner-text">{notice}</span>
-    </div>
-  {/if}
-
   <VaultPanel />
 
   {#if !initialized}
@@ -636,7 +614,7 @@
         </div>
       </div>
       <div class="connection-main">
-        <span class="connection-icon {connectionIconClass(effectiveState)}" aria-hidden="true">
+        <span class="connection-icon {connectionToneClass(effectiveState)}" aria-hidden="true">
           <Icon name="power" size={24} />
         </span>
         <div class="connection-info">
@@ -820,9 +798,28 @@
             </button>
           </div>
         {:else}
+          <div class="toolbar">
+            <label class="search-field">
+              搜索
+              <input
+                class="input search-input"
+                type="search"
+                bind:value={profileSearch}
+                placeholder="按名称、ID 或服务器地址过滤"
+              />
+            </label>
+            <span class="toolbar-count">共 {filteredProfiles.length} / {profiles.length}</span>
+          </div>
           <p class="table-note muted small">
             连接请求提交后不会阻塞，可在连接中取消或断开。已保存的密码需要 profile 开启“记住密码”才会被使用。
           </p>
+          {#if filteredProfiles.length === 0}
+            <div class="empty-state">
+              <span class="empty-icon"><Icon name="list" size={20} /></span>
+              <span class="empty-title">没有匹配的 profile</span>
+              <span class="empty-text">换个关键词，或清空搜索框查看全部 profile。</span>
+            </div>
+          {:else}
           <div class="table-wrap">
             <table class="table">
               <thead>
@@ -835,7 +832,7 @@
                 </tr>
               </thead>
               <tbody>
-                {#each profiles as profile (profile.id)}
+                {#each filteredProfiles as profile (profile.id)}
                   <tr>
                     <td>
                       <div class="profile-name">{profile.name}</div>
@@ -925,6 +922,7 @@
               </tbody>
             </table>
           </div>
+          {/if}
         {/if}
       {/if}
     </section>
@@ -1137,15 +1135,19 @@
   />
 {/if}
 
+{#if disconnectConfirm.open}
+  <ConfirmDialog
+    title={disconnectConfirm.title}
+    message={disconnectConfirm.message}
+    confirmLabel={disconnectConfirm.confirmLabel}
+    busy={disconnectConfirm.busy}
+    error={disconnectConfirm.error}
+    onconfirm={() => void disconnectConfirm.accept()}
+    oncancel={() => disconnectConfirm.cancel()}
+  />
+{/if}
+
 <style>
-  .card-banner {
-    margin-bottom: 12px;
-  }
-
-  .table-note {
-    margin-bottom: 8px;
-  }
-
   .connection-main {
     display: flex;
     align-items: center;
