@@ -10,6 +10,50 @@ export function connectionStateLabel(state: string): string {
   return STATE_LABELS[state] ?? state;
 }
 
+/** 连接状态 → 徽章配色类（App 侧边栏、Settings、VpnProfiles 共用）。 */
+export function stateBadgeClass(state: string | null): string {
+  switch (state) {
+    case 'connected':
+      return 'badge-success';
+    case 'connecting':
+    case 'reconnecting':
+      return 'badge-info';
+    case 'disconnecting':
+      return 'badge-warning';
+    default:
+      return 'badge-neutral';
+  }
+}
+
+/** 连接状态 → 强调图标的色调类（Overview hero 与 VpnProfiles 图标容器共用，页面内各自定义样式）。 */
+export function connectionToneClass(state: string | null): string {
+  switch (state) {
+    case 'connected':
+      return 'connected';
+    case 'connecting':
+    case 'reconnecting':
+      return 'busy';
+    case 'disconnecting':
+      return 'warn';
+    default:
+      return '';
+  }
+}
+
+/** 日志级别 → 徽章配色类（Overview 最近日志与 Logs 页共用）。 */
+export function logLevelBadgeClass(level: string): string {
+  switch (level.toUpperCase()) {
+    case 'ERROR':
+      return 'badge-danger';
+    case 'WARN':
+      return 'badge-warning';
+    case 'INFO':
+      return 'badge-info';
+    default:
+      return 'badge-neutral';
+  }
+}
+
 function pad(value: number, width = 2): string {
   return String(value).padStart(width, '0');
 }

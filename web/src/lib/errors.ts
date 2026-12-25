@@ -129,6 +129,12 @@ const MAPPINGS: ErrorMapping[] = [
   },
 ];
 
+/** 连接被断开请求取消（连接与断开并发时的正常结果，不应作为错误提示）。 */
+export function isDisconnectCancellation(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /connection cancelled by disconnect request/i.test(message);
+}
+
 function statusMessage(error: unknown): string | null {
   if (!(error instanceof ApiError)) {
     return null;

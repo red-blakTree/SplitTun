@@ -12,9 +12,7 @@ import {
   type DaemonState,
   type SystemInfo,
 } from './api';
-
-const RECONNECT_BASE_DELAY_MS = 1000;
-const RECONNECT_MAX_DELAY_MS = 15000;
+import { ReconnectingSocket } from './ws';
 
 function isConnectionState(value: unknown): value is ConnectionState {
   return (
@@ -76,11 +74,40 @@ class ConnectionStore {
   loaded = $state(false);
   lastError = $state<string | null>(null);
 
-  private socket: WebSocket | null = null;
-  private reconnectTimer: number | null = null;
-  private reconnectAttempt = 0;
   private eventsActive = false;
   private revision = 0;
+  private socket = new ReconnectingSocket({
+    open: () => openStateStream(),
+    active: () => this.eventsActive,
+    onMessage: (event: MessageEvent) => {
+      if (typeof event.data !== 'string') {
+        return;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(event.data);
+      } catch {
+        // 忽略无法解析的帧，保持最后一次已知状态。
+        return;
+      }
+      const state = parseDaemonState(parsed);
+      if (state) {
+        this.applyDaemonState(state);
+      }
+    },
+    // 4401 = 会话过期：终止事件流并回到登录页。
+    onClose: (event: CloseEvent) => {
+      if (event.code === 4401) {
+        this.eventsActive = false;
+        reportSessionExpired();
+        return false;
+      }
+      return true;
+    },
+    onCreateError: (error: unknown) => {
+      this.lastError = errorMessage(error);
+    },
+  });
 
   applySystem(system: SystemInfo): void {
     this.system = system;
@@ -170,110 +197,13 @@ class ConnectionStore {
       return;
     }
     this.eventsActive = true;
-    this.reconnectAttempt = 0;
-    this.connectEvents();
+    this.socket.start();
   }
 
   /** 停止事件流并取消待重连定时器；不修改当前连接状态。 */
   stopEvents(): void {
     this.eventsActive = false;
-    this.clearReconnectTimer();
-    const current = this.socket;
-    this.socket = null;
-    if (current) {
-      current.onopen = null;
-      current.onmessage = null;
-      current.onerror = null;
-      current.onclose = null;
-      if (
-        current.readyState === WebSocket.OPEN ||
-        current.readyState === WebSocket.CONNECTING
-      ) {
-        current.close();
-      }
-    }
-  }
-
-  private connectEvents(): void {
-    if (!this.eventsActive) {
-      return;
-    }
-    let next: WebSocket;
-    try {
-      next = openStateStream();
-    } catch (error) {
-      this.lastError = errorMessage(error);
-      this.scheduleReconnect();
-      return;
-    }
-    this.socket = next;
-
-    next.onopen = () => {
-      if (this.socket !== next) {
-        return;
-      }
-      this.reconnectAttempt = 0;
-    };
-
-    next.onmessage = (event: MessageEvent) => {
-      if (this.socket !== next || typeof event.data !== 'string') {
-        return;
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(event.data);
-      } catch {
-        // 忽略无法解析的帧，保持最后一次已知状态。
-        return;
-      }
-      const state = parseDaemonState(parsed);
-      if (state) {
-        this.applyDaemonState(state);
-      }
-    };
-
-    next.onerror = () => {
-      if (this.socket !== next) {
-        return;
-      }
-      // 浏览器随后会触发 close 并进入重连；这里不改动连接状态。
-    };
-
-    next.onclose = (event) => {
-      if (this.socket !== next) {
-        return;
-      }
-      this.socket = null;
-      if (event.code === 4401) {
-        this.eventsActive = false;
-        this.clearReconnectTimer();
-        reportSessionExpired();
-        return;
-      }
-      this.scheduleReconnect();
-    };
-  }
-
-  private scheduleReconnect(): void {
-    if (!this.eventsActive || this.reconnectTimer !== null) {
-      return;
-    }
-    const delay = Math.min(
-      RECONNECT_MAX_DELAY_MS,
-      RECONNECT_BASE_DELAY_MS * 2 ** this.reconnectAttempt,
-    );
-    this.reconnectAttempt += 1;
-    this.reconnectTimer = window.setTimeout(() => {
-      this.reconnectTimer = null;
-      this.connectEvents();
-    }, delay);
-  }
-
-  private clearReconnectTimer(): void {
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.socket.stop();
   }
 }
 

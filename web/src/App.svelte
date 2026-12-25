@@ -20,9 +20,12 @@
   } from './lib/api';
   import { connectionStore } from './lib/connection.svelte';
   import { friendlyErrorMessage } from './lib/errors';
-  import { connectionStateLabel } from './lib/format';
+  import { connectionStateLabel, stateBadgeClass } from './lib/format';
   import Icon from './lib/Icon.svelte';
   import type { IconName } from './lib/icons';
+  import { theme, type ThemePreference } from './lib/theme.svelte';
+  import { toast } from './lib/toast.svelte';
+  import ToastHost from './lib/ToastHost.svelte';
   import { vault } from './lib/vault.svelte';
 
   type Phase = 'checking' | 'login' | 'ready' | 'error';
@@ -44,6 +47,12 @@
   ];
 
   const PAGE_IDS = new Set<string>(NAV_ITEMS.map((item) => item.id));
+
+  const THEME_LABELS: Record<ThemePreference, string> = {
+    system: '跟随系统',
+    light: '浅色',
+    dark: '深色',
+  };
 
   /** hash 路由：#/overview、#/vpn、#/rules、#/apps、#/logs、#/settings；未知 hash 回退到概览。 */
   function pageFromHash(): PageId {
@@ -141,6 +150,8 @@
   function clearSessionState() {
     connectionStore.stopEvents();
     connectionStore.reset();
+    // 会话结束后的界面通知对下一个会话没有意义。
+    toast.clear();
   }
 
   function handleUnauthorized(epoch?: number) {
@@ -280,20 +291,6 @@
 
   function connectionLabel(state: ConnectionState | null): string {
     return state === null ? '状态未知' : connectionStateLabel(state);
-  }
-
-  function stateBadgeClass(state: ConnectionState | null): string {
-    switch (state) {
-      case 'connected':
-        return 'badge-success';
-      case 'connecting':
-      case 'reconnecting':
-        return 'badge-info';
-      case 'disconnecting':
-        return 'badge-warning';
-      default:
-        return 'badge-neutral';
-    }
   }
 
   onMount(() => {
@@ -447,6 +444,16 @@
         <span>仅监听本机回环地址</span>
         <button
           type="button"
+          class="btn btn-ghost btn-sm sidebar-theme"
+          onclick={() => theme.cycle()}
+          title={`配色：${THEME_LABELS[theme.preference]}（点击切换）`}
+          aria-label={`配色：${THEME_LABELS[theme.preference]}（点击切换）`}
+        >
+          <Icon name={theme.preference === 'dark' ? 'moon' : 'sun'} size={14} />
+          配色：{THEME_LABELS[theme.preference]}
+        </button>
+        <button
+          type="button"
           class="btn btn-ghost btn-sm sidebar-logout"
           onclick={() => void handleLogout()}
           disabled={logoutBusy}
@@ -478,6 +485,8 @@
     </main>
   </div>
 {/if}
+
+<ToastHost />
 
 <style>
   .shell {
@@ -591,6 +600,11 @@
   }
 
   .sidebar-logout {
+    margin-top: 8px;
+    align-self: flex-start;
+  }
+
+  .sidebar-theme {
     margin-top: 8px;
     align-self: flex-start;
   }
@@ -774,6 +788,10 @@
     }
 
     .sidebar-logout {
+      margin-top: 0;
+    }
+
+    .sidebar-theme {
       margin-top: 0;
     }
 
