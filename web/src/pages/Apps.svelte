@@ -703,15 +703,17 @@
   </Modal>
 {/if}
 
-<ConfirmDialog
-  title={del.title}
-  message={del.message}
-  confirmLabel={del.confirmLabel}
-  busy={del.busy}
-  error={del.error}
-  onconfirm={() => void del.accept()}
-  oncancel={() => del.cancel()}
-/>
+{#if del.open}
+  <ConfirmDialog
+    title={del.title}
+    message={del.message}
+    confirmLabel={del.confirmLabel}
+    busy={del.busy}
+    error={del.error}
+    onconfirm={() => void del.accept()}
+    oncancel={() => del.cancel()}
+  />
+{/if}
 
 <style>
   .launch-hint {
