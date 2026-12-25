@@ -13,10 +13,16 @@
     type Profile,
     type Rule,
   } from '../lib/api';
+  import { toast } from '../lib/toast.svelte';
+  import ConfirmDialog from '../lib/ConfirmDialog.svelte';
   import { connectionStore } from '../lib/connection.svelte';
-  import { friendlyErrorMessage } from '../lib/errors';
-  import { connectionStateLabel, formatLogTime } from '../lib/format';
+  import { friendlyErrorMessage, isDisconnectCancellation } from '../lib/errors';
+  import { connectionStateLabel, connectionToneClass, formatLogTime, logLevelBadgeClass } from '../lib/format';
+  import { ConfirmController } from '../lib/confirm.svelte';
   import Icon from '../lib/Icon.svelte';
+
+  /** 断开连接确认框控制器。 */
+  const disconnectConfirm = new ConfirmController();
 
   type Section = 'profiles' | 'rules' | 'dns' | 'logs';
   type SectionErrors = Record<Section, string | null>;
@@ -35,8 +41,6 @@
   let refreshing = $state(false);
   let errors = $state<SectionErrors>(emptyErrors());
   let connectionError = $state<string | null>(null);
-  let actionError = $state<string | null>(null);
-  let actionNotice = $state<string | null>(null);
   let connectProfileId = $state('');
   let connectPassword = $state('');
   let connectBusy = $state(false);
@@ -129,11 +133,6 @@
     void load();
   });
 
-  function isDisconnectCancellation(err: unknown): boolean {
-    const message = err instanceof Error ? err.message : String(err);
-    return /connection cancelled by disconnect request/i.test(message);
-  }
-
   async function submitConnect(event: SubmitEvent) {
     event.preventDefault();
     if (connectBusy || disconnectBusy || !selectedProfile || connState !== 'idle') {
@@ -141,34 +140,41 @@
     }
     const password = connectPassword;
     if (!password && !canUseSavedPassword) {
-      actionError = '请输入该 profile 的 VPN 密码，或先在 VPN 配置页保存密码。';
+      toast.error('请输入该 profile 的 VPN 密码，或先在 VPN 配置页保存密码。');
       return;
     }
-    actionError = null;
-    actionNotice = null;
     connectBusy = true;
     const profileName = selectedProfile.name;
+    let settled = false;
     try {
       await connectProfile(selectedProfile.id, password || undefined);
-      actionNotice = `已连接：${profileName}`;
+      toast.success(`已连接：${profileName}`);
       connectPassword = '';
+      settled = true;
     } catch (err) {
       if (isDisconnectCancellation(err)) {
-        actionNotice = '连接已取消。';
+        toast.info('连接已取消。');
+        settled = true;
       } else {
-        actionError = friendlyErrorMessage(err);
+        toast.error(friendlyErrorMessage(err));
       }
     } finally {
       connectBusy = false;
-      try {
-        await connectionStore.refresh();
-      } catch (err) {
-        connectionError = friendlyErrorMessage(err);
+      if (settled) {
+        // 连接/取消成功后刷新完整摘要（含连接状态、规则、DNS 与日志）。
+        await load();
+      } else {
+        try {
+          await connectionStore.refresh();
+        } catch (err) {
+          connectionError = friendlyErrorMessage(err);
+        }
       }
     }
   }
 
-  async function handleDisconnect() {
+  /** 弹出断开确认框；确认后执行 doDisconnect。 */
+  function requestDisconnect() {
     if (
       disconnectBusy ||
       connState === null ||
@@ -177,20 +183,37 @@
     ) {
       return;
     }
-    actionError = null;
-    actionNotice = null;
+    const profileName = activeProfile?.name ?? connection?.profile_id ?? '当前 profile';
+    disconnectConfirm.confirm(
+      {
+        title: '断开连接',
+        message: `确定断开与“${profileName}”的 VPN 连接吗？断开期间未命中直连规则的流量会短暂中断。`,
+        confirmLabel: '断开连接',
+      },
+      async () => {
+        await doDisconnect();
+      },
+    );
+  }
+
+  async function doDisconnect() {
     disconnectBusy = true;
+    let settled = false;
     try {
       await disconnect();
-      actionNotice = '已断开连接。';
-    } catch (err) {
-      actionError = friendlyErrorMessage(err);
+      toast.success('已断开连接。');
+      settled = true;
     } finally {
       disconnectBusy = false;
-      try {
-        await connectionStore.refresh();
-      } catch (err) {
-        connectionError = friendlyErrorMessage(err);
+      if (settled) {
+        // 断开成功后刷新完整摘要（含连接状态、规则、DNS 与日志）。
+        await load();
+      } else {
+        try {
+          await connectionStore.refresh();
+        } catch (err) {
+          connectionError = friendlyErrorMessage(err);
+        }
       }
     }
   }
@@ -212,32 +235,6 @@
     }
   }
 
-  function heroClass(current: ConnectionState | null): string {
-    switch (current) {
-      case 'connected':
-        return 'connected';
-      case 'connecting':
-      case 'reconnecting':
-        return 'busy';
-      case 'disconnecting':
-        return 'warn';
-      default:
-        return '';
-    }
-  }
-
-  function levelClass(level: string): string {
-    switch (level.toUpperCase()) {
-      case 'ERROR':
-        return 'badge-danger';
-      case 'WARN':
-        return 'badge-warning';
-      case 'INFO':
-        return 'badge-info';
-      default:
-        return 'badge-neutral';
-    }
-  }
 </script>
 
 <div class="page">
@@ -245,7 +242,7 @@
     <div class="page-header-main">
       <h1 class="page-title">概览</h1>
       <p class="page-subtitle">
-        连接状态、Kill switch 与清理状态通过 /api/v1/events 事件流实时更新；profile、规则、DNS 与日志摘要仅在打开本页或手动刷新时读取，不会空闲轮询。
+        连接状态、Kill switch 与清理状态通过 /api/v1/events 事件流实时更新；profile、规则、DNS 与日志摘要只在打开本页、手动刷新或连接/断开连接完成后读取，不会空闲轮询。
       </p>
     </div>
     <div class="page-actions">
@@ -259,19 +256,6 @@
       </button>
     </div>
   </header>
-
-  {#if actionError}
-    <div class="banner banner-error" role="alert">
-      <span class="banner-icon"><Icon name="alert" size={16} /></span>
-      <span class="banner-text">{actionError}</span>
-    </div>
-  {/if}
-  {#if actionNotice}
-    <div class="banner banner-success" role="status">
-      <span class="banner-icon"><Icon name="check" size={16} /></span>
-      <span class="banner-text">{actionNotice}</span>
-    </div>
-  {/if}
 
   {#if !loaded}
     <div class="card">
@@ -288,9 +272,32 @@
           <span class="banner-text">无法读取连接状态：{connectionError}</span>
           <button type="button" class="btn btn-sm btn-ghost" onclick={() => void load()}>重试</button>
         </div>
+      {:else if connState === null}
+        <div class="unknown-state">
+          <span class="unknown-icon" aria-hidden="true">
+            <Icon name="alert" size={20} />
+          </span>
+          <div class="unknown-copy">
+            <h2 class="hero-title">连接状态未知</h2>
+            <p class="hero-meta muted">暂时无法读取 daemon 的连接状态，重试后会重新加载连接与各项摘要。</p>
+          </div>
+          <button
+            class="btn btn-sm"
+            type="button"
+            onclick={() => void load()}
+            disabled={loading || refreshing}
+          >
+            {#if loading || refreshing}
+              <span class="spinner spinner-sm"></span>
+            {:else}
+              <Icon name="refresh" size={14} />
+            {/if}
+            重试
+          </button>
+        </div>
       {:else}
         <div class="hero-main">
-          <span class="hero-icon {heroClass(connState)}" aria-hidden="true">
+          <span class="hero-icon {connectionToneClass(connState)}" aria-hidden="true">
             <Icon name="power" size={24} />
           </span>
           <div class="hero-copy">
@@ -332,7 +339,6 @@
                       disabled={connectBusy}
                       onchange={() => {
                         connectPassword = '';
-                        actionError = null;
                       }}
                     >
                       {#each profileList as profile (profile.id)}
@@ -384,7 +390,7 @@
                 <button
                   class="btn btn-danger btn-sm"
                   type="button"
-                  onclick={() => void handleDisconnect()}
+                  onclick={() => requestDisconnect()}
                   disabled={disconnectBusy || connState === 'disconnecting'}
                 >
                   {#if disconnectBusy}
@@ -606,7 +612,7 @@
           {#each recentLogs as entry (entry.seq)}
             <li>
               <span class="overview-log-time mono">{formatLogTime(entry.timestamp_ms)}</span>
-              <span class="badge {levelClass(entry.level)}">{entry.level}</span>
+              <span class="badge {logLevelBadgeClass(entry.level)}">{entry.level}</span>
               <span class="overview-log-target mono">{entry.target}</span>
               <span class="overview-log-message">{entry.message}</span>
             </li>
@@ -616,6 +622,18 @@
     </section>
   {/if}
 </div>
+
+{#if disconnectConfirm.open}
+  <ConfirmDialog
+    title={disconnectConfirm.title}
+    message={disconnectConfirm.message}
+    confirmLabel={disconnectConfirm.confirmLabel}
+    busy={disconnectConfirm.busy}
+    error={disconnectConfirm.error}
+    onconfirm={() => void disconnectConfirm.accept()}
+    oncancel={() => disconnectConfirm.cancel()}
+  />
+{/if}
 
 <style>
   .hero-card {
@@ -662,6 +680,32 @@
     border-color: var(--warning-border);
     background: var(--warning-soft);
     color: var(--warning);
+  }
+
+  .unknown-state {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .unknown-icon {
+    display: grid;
+    place-items: center;
+    width: 52px;
+    height: 52px;
+    flex-shrink: 0;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: var(--surface-2);
+    color: var(--text-muted);
+  }
+
+  .unknown-copy {
+    flex: 1 1 240px;
+    min-width: 0;
   }
 
   .hero-copy {
