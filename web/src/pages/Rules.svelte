@@ -1,10 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import type { Rule, RuleAction, RuleMatchType } from '../lib/api';
+  import { ConfirmController } from '../lib/confirm.svelte';
   import ConfirmDialog from '../lib/ConfirmDialog.svelte';
   import Icon from '../lib/Icon.svelte';
   import Modal from '../lib/Modal.svelte';
   import { MAX_PRIORITY, nextPriority, rulesStore, sortRules } from '../lib/rules.svelte';
+  import { toast } from '../lib/toast.svelte';
 
   interface RuleForm {
     matchType: RuleMatchType;
@@ -31,8 +33,9 @@
   const loadError = $derived(rulesStore.loadError);
 
   let searchQuery = $state('');
-  let error = $state<string | null>(null);
-  let notice = $state<string | null>(null);
+  let filterType = $state<'all' | RuleMatchType>('all');
+  let filterAction = $state<'all' | RuleAction>('all');
+  let filterEnabled = $state<'all' | 'enabled' | 'disabled'>('all');
 
   let formOpen = $state(false);
   let editingPriority = $state<number | null>(null);
@@ -48,30 +51,74 @@
   let formError = $state<string | null>(null);
   let saving = $state(false);
 
-  let pendingDelete = $state<Rule | null>(null);
-  let deleteError = $state<string | null>(null);
+  const del = new ConfirmController();
 
-  const indexByPriority = $derived(new Map(rules.map((rule, index) => [rule.priority, index])));
-  const filteredRules = $derived.by(() => {
-    const keyword = searchQuery.trim().toLowerCase();
-    if (!keyword) {
-      return rules;
-    }
-    return rules.filter((rule) => {
+  interface RuleFilters {
+    keyword: string;
+    type: 'all' | RuleMatchType;
+    action: 'all' | RuleAction;
+    enabled: 'all' | 'enabled' | 'disabled';
+  }
+
+  /** 当前工具栏的过滤条件快照；过滤展示与过滤态移动共用同一谓词。 */
+  function currentFilters(): RuleFilters {
+    return {
+      keyword: searchQuery.trim().toLowerCase(),
+      type: filterType,
+      action: filterAction,
+      enabled: filterEnabled,
+    };
+  }
+
+  /** 关键词 + 类型 / 动作 / 启用状态的统一过滤谓词。 */
+  function matchesFilters(rule: Rule, filters: RuleFilters): boolean {
+    if (filters.keyword) {
       const typeLabel = matchTypeLabel(rule.match.type);
       const actionLabel = rule.action === 'vpn' ? 'vpn 走vpn' : 'direct 直连';
-      return `${rule.match.pattern} ${rule.match.type} ${typeLabel} ${rule.action} ${actionLabel} ${rule.priority}`
-        .toLowerCase()
-        .includes(keyword);
-    });
+      if (
+        !`${rule.match.pattern} ${rule.match.type} ${typeLabel} ${rule.action} ${actionLabel} ${rule.priority}`
+          .toLowerCase()
+          .includes(filters.keyword)
+      ) {
+        return false;
+      }
+    }
+    if (filters.type !== 'all' && rule.match.type !== filters.type) {
+      return false;
+    }
+    if (filters.action !== 'all' && rule.action !== filters.action) {
+      return false;
+    }
+    if (filters.enabled === 'enabled' && !rule.enabled) {
+      return false;
+    }
+    if (filters.enabled === 'disabled' && rule.enabled) {
+      return false;
+    }
+    return true;
+  }
+
+  const filteredRules = $derived(rules.filter((rule) => matchesFilters(rule, currentFilters())));
+  /** 过滤结果中 priority → 下标，用于上移 / 下移按钮的边界禁用。 */
+  const visibleIndexByPriority = $derived(
+    new Map(filteredRules.map((rule, index) => [rule.priority, index])),
+  );
+  /** 编辑 / 新建时与其他规则的 priority 冲突（排除正在编辑的那条），用于表单内即时提示。 */
+  const priorityConflict = $derived.by(() => {
+    if (form.priority === null) {
+      return false;
+    }
+    return rules.some(
+      (rule) =>
+        rule.priority === form.priority &&
+        (editingPriority === null || rule.priority !== editingPriority),
+    );
   });
 
   async function load() {
     if (loading) {
       return;
     }
-    error = null;
-    notice = null;
     await rulesStore.refresh();
   }
 
@@ -83,8 +130,6 @@
     if (busy) {
       return;
     }
-    error = null;
-    notice = null;
     const result = await rulesStore.mutate((latest) => {
       const target = latest.find(
         (item) =>
@@ -99,19 +144,25 @@
       return latest;
     });
     if (!result.ok) {
-      error = result.error ?? '更新规则启用状态失败。';
+      toast.error(result.error ?? '更新规则启用状态失败。');
+      return;
     }
+    toast.success(enabled ? '规则已启用。' : '规则已禁用。');
   }
 
   async function moveRule(rule: Rule, direction: -1 | 1) {
     if (busy) {
       return;
     }
-    error = null;
-    notice = null;
+    // 过滤态移动以点击时的可见列表为准；mutate 回调执行前先固化过滤条件。
+    const filters = currentFilters();
     const result = await rulesStore.mutate((latest) => {
       const sorted = sortRules(latest);
-      const index = sorted.findIndex(
+      const visible = sorted.filter((item) => matchesFilters(item, filters));
+      if (visible.length <= 1) {
+        return { error: '当前过滤结果只有一条规则，无法移动。' };
+      }
+      const index = visible.findIndex(
         (item) =>
           item.priority === rule.priority &&
           item.match.type === rule.match.type &&
@@ -121,18 +172,20 @@
         return { error: '该规则已发生变化或不存在，规则列表已刷新，请检查后重试。' };
       }
       const targetIndex = index + direction;
-      if (targetIndex < 0 || targetIndex >= sorted.length) {
-        return { error: '规则已到达列表边界，规则列表已刷新。' };
+      if (targetIndex < 0 || targetIndex >= visible.length) {
+        return { error: '规则已到达当前过滤结果的边界，规则列表已刷新。' };
       }
-      const current = sorted[index];
-      const neighbor = sorted[targetIndex];
+      const current = visible[index];
+      const neighbor = visible[targetIndex];
       // 只交换相邻两条规则的 priority，保持全表 priority 唯一；本次操作只提交一次 PUT。
       [current.priority, neighbor.priority] = [neighbor.priority, current.priority];
       return sorted;
     });
     if (!result.ok) {
-      error = result.error ?? '调整规则顺序失败。';
+      toast.error(result.error ?? '调整规则顺序失败。');
+      return;
     }
+    toast.success(direction === -1 ? '规则已上移。' : '规则已下移。');
   }
 
   function openCreate() {
@@ -141,7 +194,7 @@
     }
     const priority = nextPriority(rules);
     if (priority === null) {
-      error = '现有规则的最大 priority 过高，无法再按 +10 分配新优先级。请手动编辑优先级后重试。';
+      toast.error('现有规则的最大 priority 过高，无法再按 +10 分配新优先级。请手动编辑优先级后重试。');
       return;
     }
     editingPriority = null;
@@ -214,8 +267,6 @@
 
     saving = true;
     formError = null;
-    error = null;
-    notice = null;
     try {
       const result = await rulesStore.mutate((latest) => {
         if (editing === null) {
@@ -253,7 +304,7 @@
         formError = result.error ?? '规则保存失败。';
         return;
       }
-      notice = editing === null ? '规则已添加。' : '规则已更新。';
+      toast.success(editing === null ? '规则已添加。' : '规则已更新。');
       formOpen = false;
     } finally {
       saving = false;
@@ -264,45 +315,33 @@
     if (busy) {
       return;
     }
-    pendingDelete = rule;
-    deleteError = null;
-  }
-
-  function cancelDelete() {
-    if (busy) {
-      return;
-    }
-    pendingDelete = null;
-    deleteError = null;
-  }
-
-  async function confirmDelete() {
-    if (!pendingDelete || busy) {
-      return;
-    }
-    const target = pendingDelete;
-    deleteError = null;
-    error = null;
-    notice = null;
-    const result = await rulesStore.mutate((latest) => {
-      if (
-        !latest.some(
-          (rule) =>
-            rule.priority === target.priority &&
-            rule.match.type === target.match.type &&
-            rule.match.pattern === target.match.pattern,
-        )
-      ) {
-        return { error: '该规则已发生变化或不存在，列表已刷新，请检查后重试。' };
-      }
-      return latest.filter((rule) => rule.priority !== target.priority);
-    });
-    if (!result.ok) {
-      deleteError = result.error ?? '删除规则失败。';
-      return;
-    }
-    pendingDelete = null;
-    notice = '规则已删除。';
+    del.confirm(
+      {
+        title: '删除分流规则',
+        message: `确定删除 priority 为 ${rule.priority} 的规则“${rule.match.pattern}”吗？删除后会立即写入 daemon。`,
+        confirmLabel: '删除规则',
+      },
+      async () => {
+        const result = await rulesStore.mutate((latest) => {
+          if (
+            !latest.some(
+              (item) =>
+                item.priority === rule.priority &&
+                item.match.type === rule.match.type &&
+                item.match.pattern === rule.match.pattern,
+            )
+          ) {
+            return { error: '该规则已发生变化或不存在，列表已刷新，请检查后重试。' };
+          }
+          return latest.filter((item) => item.priority !== rule.priority);
+        });
+        if (!result.ok) {
+          // 抛错让错误留在确认框内，由 ConfirmController 展示。
+          throw new Error(result.error ?? '删除规则失败。');
+        }
+        toast.success('规则已删除。');
+      },
+    );
   }
 </script>
 
@@ -369,26 +408,6 @@
           </button>
         </div>
       {/if}
-      {#if error}
-        <div class="card-banner banner banner-error" role="alert">
-          <span class="banner-icon"><Icon name="alert" size={16} /></span>
-          <span class="banner-text">{error}（界面已回滚到本次修改前的状态）</span>
-          <button
-            type="button"
-            class="btn btn-sm btn-ghost"
-            onclick={() => void load()}
-            disabled={busy || loading}
-          >
-            重新读取
-          </button>
-        </div>
-      {/if}
-      {#if notice}
-        <div class="card-banner banner banner-success" role="status">
-          <span class="banner-icon"><Icon name="check" size={16} /></span>
-          <span class="banner-text">{notice}</span>
-        </div>
-      {/if}
 
       {#if rules.length === 0}
         <div class="empty-state">
@@ -399,7 +418,7 @@
           </span>
         </div>
       {:else}
-        <div class="rules-toolbar">
+        <div class="toolbar">
           <label class="search-field">
             搜索
             <input
@@ -412,6 +431,33 @@
               spellcheck="false"
             />
           </label>
+          <span class="filter-group">
+            <label class="search-field">
+              类型
+              <select class="select" bind:value={filterType} aria-label="按类型过滤">
+                <option value="all">全部</option>
+                <option value="domain">域名</option>
+                <option value="app">应用</option>
+                <option value="flatpak">Flatpak</option>
+              </select>
+            </label>
+            <label class="search-field">
+              动作
+              <select class="select" bind:value={filterAction} aria-label="按动作过滤">
+                <option value="all">全部</option>
+                <option value="vpn">走 VPN</option>
+                <option value="direct">直连</option>
+              </select>
+            </label>
+            <label class="search-field">
+              启用
+              <select class="select" bind:value={filterEnabled} aria-label="按启用状态过滤">
+                <option value="all">全部</option>
+                <option value="enabled">启用</option>
+                <option value="disabled">禁用</option>
+              </select>
+            </label>
+          </span>
           {#if searchQuery.trim()}
             <button
               type="button"
@@ -421,7 +467,7 @@
               清除搜索
             </button>
           {/if}
-          <span class="muted small rules-count">
+          <span class="toolbar-count">
             显示 {filteredRules.length} / 共 {rules.length} 条
           </span>
         </div>
@@ -430,19 +476,25 @@
           <div class="empty-state">
             <span class="empty-icon"><Icon name="list" size={20} /></span>
             <span class="empty-title">没有匹配的规则</span>
-            <span class="empty-text">清除搜索关键词后即可查看全部规则。</span>
+            <span class="empty-text">清除搜索关键词与过滤条件后即可查看全部规则。</span>
             <button
               type="button"
               class="btn btn-sm"
-              onclick={() => (searchQuery = '')}
+              onclick={() => {
+                searchQuery = '';
+                filterType = 'all';
+                filterAction = 'all';
+                filterEnabled = 'all';
+              }}
             >
-              清除搜索
+              清除搜索与过滤
             </button>
           </div>
         {:else}
           <p class="table-note muted small">
-            共 {rules.length} 条规则，按 priority 升序显示。上移 / 下移会交换相邻两条规则的 priority；每次修改都会先读取最新全表，再以单次
-            PUT 提交。
+            共 {rules.length} 条规则，按 priority 升序显示。上移 / 下移会交换相邻两条规则的
+            priority；过滤状态下与可见列表中的邻居交换。每次修改都会先读取最新全表，再以单次 PUT
+            提交。
           </p>
           <div class="table-wrap">
             <table class="table">
@@ -494,22 +546,23 @@
                         <button
                           type="button"
                           class="icon-btn"
-                          title="上移（与上一条规则交换 priority）"
+                          title="上移（与可见列表中的上一条规则交换 priority）"
                           aria-label="上移"
                           onclick={() => void moveRule(rule, -1)}
-                          disabled={busy || (indexByPriority.get(rule.priority) ?? 0) === 0}
+                          disabled={busy || (visibleIndexByPriority.get(rule.priority) ?? 0) === 0}
                         >
                           <Icon name="up" size={16} />
                         </button>
                         <button
                           type="button"
                           class="icon-btn"
-                          title="下移（与下一条规则交换 priority）"
+                          title="下移（与可见列表中的下一条规则交换 priority）"
                           aria-label="下移"
                           onclick={() => void moveRule(rule, 1)}
                           disabled={
                             busy ||
-                            (indexByPriority.get(rule.priority) ?? 0) >= rules.length - 1
+                            (visibleIndexByPriority.get(rule.priority) ?? 0) >=
+                              filteredRules.length - 1
                           }
                         >
                           <Icon name="down" size={16} />
@@ -611,6 +664,11 @@
             disabled={saving}
           />
           <span class="hint">数值越小越先匹配；全部规则中必须唯一。</span>
+          {#if priorityConflict}
+            <span class="field-warning" role="alert">
+              priority {form.priority} 已被其他规则使用，提交将被拒绝。
+            </span>
+          {/if}
         </label>
         <div class="field">
           启用状态
@@ -647,66 +705,23 @@
   </Modal>
 {/if}
 
-{#if pendingDelete}
+{#if del.open}
   <ConfirmDialog
-    title="删除分流规则"
-    message={`确定删除 priority 为 ${pendingDelete.priority} 的规则“${pendingDelete.match.pattern}”吗？删除后会立即写入 daemon。`}
-    confirmLabel="删除规则"
-    busy={busy}
-    error={deleteError}
-    onconfirm={() => void confirmDelete()}
-    oncancel={cancelDelete}
+    title={del.title}
+    message={del.message}
+    confirmLabel={del.confirmLabel}
+    busy={del.busy}
+    error={del.error}
+    onconfirm={() => void del.accept()}
+    oncancel={() => del.cancel()}
   />
 {/if}
 
 <style>
-  .card-banner {
-    margin-bottom: 12px;
-  }
-
-  .rules-toolbar {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    margin-bottom: 10px;
-  }
-
-  .search-field {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--text-secondary);
+  /* priority 冲突的表单内即时提示。 */
+  .field-warning {
     font-size: 12.5px;
-    font-weight: 600;
-  }
-
-  .search-field .search-input {
-    width: min(320px, 60vw);
-    min-height: 32px;
-    padding: 4px 10px;
-    font-size: 13px;
-  }
-
-  .rules-count {
-    margin-left: auto;
-  }
-
-  .table-note {
-    margin-bottom: 8px;
-  }
-
-  .priority-value {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 36px;
-    padding: 2px 8px;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background: var(--surface-2);
-    font-size: 12.5px;
-    font-variant-numeric: tabular-nums;
+    color: var(--danger);
   }
 
   .rule-form {
