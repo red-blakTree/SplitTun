@@ -183,10 +183,30 @@ pub(super) fn merged_route_decision(
     now: Instant,
 ) -> OriginDecision {
     let Some(normalized) = policy::normalize_domain(domain) else {
+        let source = domain.trim_end_matches('.').to_ascii_lowercase();
+        let Some(app_priority) = origin else {
+            return OriginDecision {
+                source,
+                priority: None,
+                action: RuleAction::Direct,
+                track: false,
+            };
+        };
+        // Domain rules cannot match a non-hostname, but the app rule that owns
+        // the query still decides its upstream. Such a decision must stay out
+        // of the shared address cache.
+        let action = policy
+            .compiled_rules()
+            .iter()
+            .find(|rule| {
+                matches!(rule.matcher, CompiledMatch::App(_)) && rule.priority == app_priority
+            })
+            .map(|rule| rule.action)
+            .unwrap_or(RuleAction::Direct);
         return OriginDecision {
-            source: domain.trim_end_matches('.').to_ascii_lowercase(),
-            priority: None,
-            action: RuleAction::Direct,
+            source,
+            priority: Some(app_priority),
+            action,
             track: false,
         };
     };
@@ -967,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_domain_stays_direct_for_app_origin() {
+    fn invalid_domain_uses_app_rule_action_for_app_origin() {
         let policy = Policy::new(&[app_rule(RuleAction::Vpn, 10)]).unwrap();
         let decision = merged_route_decision(
             &policy,
@@ -975,6 +995,57 @@ mod tests {
             None,
             "_sip._tcp.example.com",
             Some(10),
+            Instant::now(),
+        );
+        assert_eq!(decision.source, "_sip._tcp.example.com");
+        assert_eq!(decision.priority, Some(10));
+        assert_eq!(decision.action, RuleAction::Vpn);
+        assert!(!decision.track);
+    }
+
+    #[test]
+    fn trailing_invalid_domain_uses_app_rule_action_for_app_origin() {
+        let policy = Policy::new(&[app_rule(RuleAction::Vpn, 10)]).unwrap();
+        let decision = merged_route_decision(
+            &policy,
+            &DnsCache::default(),
+            None,
+            "_ldap._tcp.corp.",
+            Some(10),
+            Instant::now(),
+        );
+        assert_eq!(decision.source, "_ldap._tcp.corp");
+        assert_eq!(decision.priority, Some(10));
+        assert_eq!(decision.action, RuleAction::Vpn);
+        assert!(!decision.track);
+    }
+
+    #[test]
+    fn invalid_domain_missing_app_rule_is_direct_untracked() {
+        let policy = Policy::new(&[app_rule(RuleAction::Vpn, 10)]).unwrap();
+        let decision = merged_route_decision(
+            &policy,
+            &DnsCache::default(),
+            None,
+            "_sip._tcp.example.com",
+            Some(99),
+            Instant::now(),
+        );
+        assert_eq!(decision.source, "_sip._tcp.example.com");
+        assert_eq!(decision.priority, Some(99));
+        assert_eq!(decision.action, RuleAction::Direct);
+        assert!(!decision.track);
+    }
+
+    #[test]
+    fn invalid_domain_without_origin_stays_direct_untracked() {
+        let policy = Policy::new(&[app_rule(RuleAction::Vpn, 10)]).unwrap();
+        let decision = merged_route_decision(
+            &policy,
+            &DnsCache::default(),
+            None,
+            "_sip._tcp.example.com",
+            None,
             Instant::now(),
         );
         assert_eq!(decision.source, "_sip._tcp.example.com");
