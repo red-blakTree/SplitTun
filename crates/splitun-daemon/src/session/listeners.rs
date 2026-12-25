@@ -8,15 +8,16 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
 
 use crate::dns;
-use crate::policy::Policy;
+use crate::policy::{MAX_APP_DNS_LISTENERS, Policy};
 
 use super::NetworkSession;
 
 /// First loopback address used for per-app DNS listeners; each app rule's
 /// listener gets the next free address starting here.
 const APP_DNS_LISTEN_BASE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 100);
-/// Maximum number of app rules that can have a per-app DNS listener.
-pub(super) const MAX_APP_DNS_LISTENERS: u8 = 64;
+/// The listener pool is twice the active limit so a full pool can bind a
+/// complete replacement while its old listeners stay alive until nft swap.
+const APP_DNS_LISTEN_POOL_SIZE: u8 = 2 * MAX_APP_DNS_LISTENERS;
 
 /// DNS listeners serving queries asked by the processes of one app rule.
 pub(super) struct OriginListener {
@@ -100,21 +101,21 @@ async fn stop_listener(listener: OriginListener) {
 ///
 /// Existing listeners for a priority that is still present are reused without
 /// rebinding. Addresses held by any stale listener are skipped until that
-/// listener is torn down. Every bind error is treated as the candidate address
-/// being unavailable and the next loopback address is tried; the final error is
-/// reported when none of the slots can be bound.
+/// listener is torn down; the doubled pool lets a full active set and its full
+/// replacement coexist for the brief nft-swap window. Every bind error is
+/// treated as the candidate address being unavailable and the next loopback
+/// address is tried; the final error is reported when none of the slots can be
+/// bound.
 pub(super) async fn build_origin_listeners(
     policy: &Policy,
     existing: &BTreeMap<u32, Ipv4Addr>,
     port: u16,
 ) -> Result<Vec<OriginBinding>, String> {
+    policy.validate_app_rule_limit()?;
     let priorities = policy.app_rule_priorities();
-    if priorities.len() > usize::from(MAX_APP_DNS_LISTENERS) {
-        return Err("too many app rules for per-app DNS listeners".into());
-    }
     let base = APP_DNS_LISTEN_BASE.octets();
     let mut next_last = base[3];
-    let max_last = base[3].saturating_add(MAX_APP_DNS_LISTENERS);
+    let max_last = base[3].saturating_add(APP_DNS_LISTEN_POOL_SIZE);
     let mut used: BTreeSet<Ipv4Addr> = existing.values().copied().collect();
     let mut bindings = Vec::with_capacity(priorities.len());
     for priority in priorities {
@@ -240,5 +241,54 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("too many app rules"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn origin_listeners_bind_full_replacement_pool_while_old_listeners_live() {
+        let port = free_loopback_port();
+        let old_rules: Vec<Rule> = (0..MAX_APP_DNS_LISTENERS)
+            .map(|priority| Rule {
+                match_rule: RuleMatch::App {
+                    pattern: format!("app{priority}"),
+                },
+                action: RuleAction::Vpn,
+                priority: u32::from(priority),
+                enabled: true,
+            })
+            .collect();
+        let old_policy = Policy::new(&old_rules).unwrap();
+        let old_bindings = build_origin_listeners(&old_policy, &BTreeMap::new(), port)
+            .await
+            .unwrap();
+        assert_eq!(old_bindings.len(), usize::from(MAX_APP_DNS_LISTENERS));
+        assert_eq!(old_bindings[0].address, Ipv4Addr::new(127, 0, 0, 100));
+        assert_eq!(
+            old_bindings[old_bindings.len() - 1].address,
+            Ipv4Addr::new(127, 0, 0, 163)
+        );
+        let existing: BTreeMap<u32, Ipv4Addr> = old_bindings
+            .iter()
+            .map(|binding| (binding.priority, binding.address))
+            .collect();
+
+        let new_rules: Vec<Rule> = (MAX_APP_DNS_LISTENERS..2 * MAX_APP_DNS_LISTENERS)
+            .map(|priority| Rule {
+                match_rule: RuleMatch::App {
+                    pattern: format!("app{priority}"),
+                },
+                action: RuleAction::Vpn,
+                priority: u32::from(priority),
+                enabled: true,
+            })
+            .collect();
+        let new_policy = Policy::new(&new_rules).unwrap();
+        let new_bindings = build_origin_listeners(&new_policy, &existing, port)
+            .await
+            .unwrap();
+        assert_eq!(new_bindings.len(), usize::from(MAX_APP_DNS_LISTENERS));
+        for (index, binding) in new_bindings.iter().enumerate() {
+            assert_eq!(binding.address, Ipv4Addr::new(127, 0, 0, 164 + index as u8));
+            assert!(binding.sockets.is_some());
+        }
     }
 }

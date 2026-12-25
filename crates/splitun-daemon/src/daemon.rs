@@ -687,6 +687,10 @@ impl Daemon {
                 return;
             }
         };
+        if let Err(error) = policy.validate_app_rule_limit() {
+            let _ = reply.send(Response::error(error));
+            return;
+        }
         let prepared =
             match self
                 .rule_tx
@@ -2036,6 +2040,57 @@ mod tests {
             Response::Error { .. }
         ));
         send_line(&mut client, r#"{"type":"get_rules","protocol_version":1}"#).await;
+        assert_eq!(read_response(&mut client).await, Response::rules(rules));
+        drop(client);
+        expect_exit(daemon).await;
+    }
+
+    #[tokio::test]
+    async fn set_rules_rejects_more_app_rules_than_listeners() {
+        let socket = TempSocket::new("too-many-app-rules");
+        let daemon = spawn_daemon(&socket, true, FakeStart::Connected).await;
+        let mut client = connect(&socket.path).await;
+        send_line(
+            &mut client,
+            r#"{"type":"set_rules","protocol_version":1,"rules":[{"match":{"type":"domain","pattern":"^.+\\.example\\.com$"},"action":"vpn","priority":10,"enabled":true}]}"#,
+        )
+        .await;
+        assert_eq!(read_response(&mut client).await, Response::ok());
+
+        let max = usize::from(crate::policy::MAX_APP_DNS_LISTENERS);
+        let rules: Vec<String> = (0..=max)
+            .map(|priority| {
+                format!(
+                    r#"{{"match":{{"type":"app","pattern":"app{priority}"}},"action":"vpn","priority":{priority},"enabled":true}}"#
+                )
+            })
+            .collect();
+        send_line(
+            &mut client,
+            &format!(
+                r#"{{"type":"set_rules","protocol_version":1,"rules":[{}]}}"#,
+                rules.join(",")
+            ),
+        )
+        .await;
+        match read_response(&mut client).await {
+            Response::Error { message, .. } => {
+                assert!(message.contains("65 enabled"), "{message}");
+                assert!(message.contains("maximum 64"), "{message}");
+                assert!(message.contains("remove or disable app rules"), "{message}");
+            }
+            response => panic!("expected a capacity error, got {response:?}"),
+        }
+
+        send_line(&mut client, r#"{"type":"get_rules","protocol_version":1}"#).await;
+        let rules = vec![Rule {
+            match_rule: RuleMatch::Domain {
+                pattern: "^.+\\.example\\.com$".into(),
+            },
+            action: RuleAction::Vpn,
+            priority: 10,
+            enabled: true,
+        }];
         assert_eq!(read_response(&mut client).await, Response::rules(rules));
         drop(client);
         expect_exit(daemon).await;

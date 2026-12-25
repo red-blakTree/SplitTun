@@ -13,6 +13,8 @@ use regex::{Regex, RegexBuilder};
 use splitun_protocol::{Rule, RuleAction, RuleMatch, validate_flatpak_id};
 
 pub const MAX_DOMAIN_REGEX_LEN: usize = 4096;
+/// Maximum number of enabled app rules that can have a per-app DNS listener.
+pub const MAX_APP_DNS_LISTENERS: u8 = 64;
 
 #[derive(Debug, Clone)]
 pub struct DomainPattern {
@@ -283,6 +285,23 @@ impl Policy {
             .map(|rule| rule.priority)
             .collect()
     }
+
+    /// Reject policies that cannot be represented by the fixed pool of
+    /// per-app DNS listeners. Disabled and domain rules do not consume slots.
+    pub fn validate_app_rule_limit(&self) -> Result<(), String> {
+        let count = self
+            .rules
+            .iter()
+            .filter(|rule| matches!(rule.matcher, CompiledMatch::App(_)))
+            .count();
+        if count > usize::from(MAX_APP_DNS_LISTENERS) {
+            return Err(format!(
+                "too many app rules for per-app DNS listeners: {count} enabled app rules, \
+                 maximum {MAX_APP_DNS_LISTENERS}; remove or disable app rules"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Lowercase and validate a DNS name without a trailing dot. Returns `None`
@@ -438,6 +457,31 @@ mod tests {
         ])
         .unwrap_err();
         assert!(error.contains("priority 10"), "{error}");
+    }
+
+    #[test]
+    fn validate_app_rule_limit_counts_only_enabled_app_rules() {
+        let mut rules: Vec<Rule> = (0..MAX_APP_DNS_LISTENERS)
+            .map(|priority| {
+                app_rule(
+                    &format!("app{priority}"),
+                    RuleAction::Vpn,
+                    u32::from(priority),
+                    true,
+                )
+            })
+            .collect();
+        rules.push(app_rule("disabled-app", RuleAction::Vpn, 64, false));
+        rules.push(rule("^example\\.com$", RuleAction::Vpn, 65, true));
+        let policy = Policy::new(&rules).unwrap();
+        assert!(policy.validate_app_rule_limit().is_ok());
+
+        rules[64].enabled = true;
+        let policy = Policy::new(&rules).unwrap();
+        let error = policy.validate_app_rule_limit().unwrap_err();
+        assert!(error.contains("65 enabled"), "{error}");
+        assert!(error.contains("maximum 64"), "{error}");
+        assert!(error.contains("remove or disable app rules"), "{error}");
     }
 
     #[test]
