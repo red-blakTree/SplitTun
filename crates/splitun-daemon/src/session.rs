@@ -332,6 +332,15 @@ impl NetworkSession {
         if state.tunnel.is_none() || !state.armed {
             return Err("reconnect callback without an active tunnel".into());
         }
+        // Install the drop rules before tearing down the previous tunnel: the
+        // old IPv4/IPv6 policy rules and routes must not disappear while the
+        // previous ruleset still marks VPN traffic toward the main table.
+        let kill_plan = build_kill_switch_plan(&state)?;
+        mark_degraded(&mut state);
+        drop(state);
+        net::apply_nft(&kill_plan).await?;
+        let mut state = self.inner.lock().await;
+        state.nft_installed = true;
         if let Some(old) = state.applied.take()
             && let Err(error) = self.net.cleanup(&old).await
         {
