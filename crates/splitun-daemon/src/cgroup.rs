@@ -1,6 +1,7 @@
 //! cgroup v2 management for launcher-assisted application routing.
 //!
-//! Every enabled app rule gets one leaf cgroup under `/sys/fs/cgroup/splitun`.
+//! Every distinct enabled app matcher gets one leaf cgroup under
+//! `/sys/fs/cgroup/splitun`; duplicate rules with the same matcher share it.
 //! The nftables ruleset matches that leaf with `socket cgroupv2`; the daemon
 //! moves launcher processes into the leaf selected by the app rule matching
 //! the target executable.

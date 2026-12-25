@@ -1,4 +1,4 @@
-//! Daemon-level placement of launcher processes into per-app-rule cgroups.
+//! Daemon-level placement of launcher processes into per-app-matcher cgroups.
 //! Unlike the network session, placement does not depend on a VPN connection:
 //! cgroups are created when rules load, survive disconnects and daemon restarts,
 //! and the nftables ruleset simply starts covering processes already inside
@@ -20,22 +20,18 @@ const FNV_PRIME: u64 = 0x100000001b3;
 ///
 /// The name is derived only from the matcher: it carries no per-session
 /// generation, so cgroups survive daemon restarts and changing a rule's
-/// priority or action does not rename its cgroup. The hash is FNV-1a 64-bit
-/// rather than `DefaultHasher`, whose output is not stable across Rust
-/// versions. When the same matcher appears more than once in the policy,
-/// `disambiguate` appends the rule priority so every rule keeps its own leaf.
-pub fn rule_cgroup_name(matcher: &AppPattern, priority: u32, disambiguate: bool) -> String {
+/// priority or action does not rename its cgroup. Duplicate rules with the
+/// same matcher intentionally share this leaf; the first matching rule's
+/// action still decides their behavior. The hash is FNV-1a 64-bit rather than
+/// `DefaultHasher`, whose output is not stable across Rust versions.
+pub fn rule_cgroup_name(matcher: &AppPattern) -> String {
     let (kind, pattern) = match matcher {
         AppPattern::Name(name) => ("name", name),
         AppPattern::Path(path) => ("path", path),
         AppPattern::Flatpak(app_id) => ("flatpak", app_id),
     };
     let hash = fnv1a(kind.as_bytes(), pattern.as_bytes());
-    if disambiguate {
-        format!("app_{kind}_{hash:016x}_p{priority}")
-    } else {
-        format!("app_{kind}_{hash:016x}")
-    }
+    format!("app_{kind}_{hash:016x}")
 }
 
 /// FNV-1a 64-bit hash of `kind`, a NUL separator and `pattern`.
@@ -212,13 +208,19 @@ impl AppPlacement {
         self.remove_unreferenced(stage_dirs.into_values());
     }
 
-    /// Remove cgroups no longer referenced by the committed mapping or any
-    /// active stage. Busy or failing removals are remembered for retry.
-    fn remove_unreferenced(&mut self, names: impl IntoIterator<Item = String>) {
+    /// Names referenced by the committed mapping or any active stage.
+    fn referenced_names(&self) -> BTreeSet<String> {
         let mut keep: BTreeSet<String> = self.dirs.values().cloned().collect();
         for dirs in self.staged.values() {
             keep.extend(dirs.values().cloned());
         }
+        keep
+    }
+
+    /// Remove cgroups no longer referenced by the committed mapping or any
+    /// active stage. Busy or failing removals are remembered for retry.
+    fn remove_unreferenced(&mut self, names: impl IntoIterator<Item = String>) {
+        let keep = self.referenced_names();
         let stale: Vec<String> = names
             .into_iter()
             .filter(|name| !keep.contains(name))
@@ -260,8 +262,14 @@ impl AppPlacement {
 
     /// Retry removing cgroups left behind by removed or changed rules.
     pub fn retry_pending_cleanup(&mut self) -> Vec<String> {
+        let keep = self.referenced_names();
         let pending = std::mem::take(&mut self.pending_cleanup);
         for name in pending {
+            if keep.contains(&name) {
+                // A later policy or active stage re-created this name; leave
+                // its directory alone and stop treating it as pending.
+                continue;
+            }
             match self.cgroups.remove(&name) {
                 Ok(RemoveOutcome::Removed) => {}
                 Ok(RemoveOutcome::Busy) => {
@@ -366,22 +374,25 @@ impl AppPlacement {
     }
 
     fn remove_stale(&mut self, stale: &[String], warnings: &mut Vec<String>) {
+        // Duplicate matchers can map several priorities to one leaf; make each
+        // removal, warning and pending entry happen exactly once.
+        let stale: BTreeSet<String> = stale.iter().cloned().collect();
         for name in stale {
-            match self.cgroups.remove(name) {
+            match self.cgroups.remove(&name) {
                 Ok(RemoveOutcome::Removed) => {
-                    self.pending_cleanup.remove(name);
+                    self.pending_cleanup.remove(&name);
                 }
                 Ok(RemoveOutcome::Busy) => {
                     tracing::warn!(
                         cgroup = %name,
                         "failed to remove unused cgroup because it is still busy; will retry"
                     );
-                    self.pending_cleanup.insert(name.clone());
+                    self.pending_cleanup.insert(name);
                 }
                 Err(error) => {
                     tracing::warn!(cgroup = %name, "failed to remove unused cgroup: {error}");
                     warnings.push(error);
-                    self.pending_cleanup.insert(name.clone());
+                    self.pending_cleanup.insert(name);
                 }
             }
         }
@@ -389,36 +400,16 @@ impl AppPlacement {
 }
 
 /// Priority -> leaf cgroup name for every enabled app rule in `policy`.
-/// Duplicate matchers are disambiguated by priority so each rule keeps its own
-/// leaf. Shared by `sync`, `join`, and startup residual cleanup.
+/// Rules with the same matcher share one stable leaf. Shared by `sync`,
+/// `join`, and startup residual cleanup.
 fn names_for_policy(policy: &Policy) -> BTreeMap<u32, String> {
-    let mut counts: BTreeMap<(u8, &str), usize> = BTreeMap::new();
-    for rule in policy.compiled_rules() {
-        if let CompiledMatch::App(matcher) = &rule.matcher {
-            *counts.entry(matcher_key(matcher)).or_insert(0) += 1;
-        }
-    }
     let mut names = BTreeMap::new();
     for rule in policy.compiled_rules() {
         if let CompiledMatch::App(matcher) = &rule.matcher {
-            let count = counts.get(&matcher_key(matcher)).copied().unwrap_or(1);
-            names.insert(
-                rule.priority,
-                rule_cgroup_name(matcher, rule.priority, count > 1),
-            );
+            names.insert(rule.priority, rule_cgroup_name(matcher));
         }
     }
     names
-}
-
-/// Stable identity of an app matcher for duplicate detection. Uses the same
-/// kind tags as [`rule_cgroup_name`].
-fn matcher_key(matcher: &AppPattern) -> (u8, &str) {
-    match matcher {
-        AppPattern::Name(name) => (0, name),
-        AppPattern::Path(path) => (1, path),
-        AppPattern::Flatpak(app_id) => (2, app_id),
-    }
 }
 
 #[cfg(test)]
@@ -466,8 +457,8 @@ mod tests {
     #[test]
     fn cgroup_name_is_stable_across_calls_and_policy_instances() {
         let matcher = AppPattern::Name("curl".into());
-        let first = rule_cgroup_name(&matcher, 10, false);
-        let second = rule_cgroup_name(&AppPattern::Name("curl".into()), 10, false);
+        let first = rule_cgroup_name(&matcher);
+        let second = rule_cgroup_name(&AppPattern::Name("curl".into()));
         assert_eq!(first, second);
         assert!(first.starts_with("app_name_"), "{first}");
         assert_eq!(first.len(), "app_name_".len() + 16, "{first}");
@@ -477,24 +468,14 @@ mod tests {
         // only non-prefix characters are the lowercase hex hash.
         assert!(!first.contains('g'), "{first}");
         assert!(
-            rule_cgroup_name(&AppPattern::Path("/usr/bin/curl".into()), 10, false)
-                .starts_with("app_path_")
+            rule_cgroup_name(&AppPattern::Path("/usr/bin/curl".into())).starts_with("app_path_")
         );
         assert!(
-            rule_cgroup_name(
-                &AppPattern::Flatpak("org.mozilla.firefox".into()),
-                10,
-                false
-            )
-            .starts_with("app_flatpak_")
+            rule_cgroup_name(&AppPattern::Flatpak("org.mozilla.firefox".into()))
+                .starts_with("app_flatpak_")
         );
-        // Disambiguation appends the priority only when requested.
-        assert_eq!(rule_cgroup_name(&matcher, 20, true), format!("{first}_p20"));
         // The hash is FNV-1a rather than a per-version DefaultHasher.
-        assert_eq!(
-            rule_cgroup_name(&matcher, 10, false),
-            "app_name_3d776f1f7150f514"
-        );
+        assert_eq!(rule_cgroup_name(&matcher), "app_name_3d776f1f7150f514");
     }
 
     #[test]
@@ -516,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_matchers_get_disambiguated_names() {
+    fn duplicate_matchers_share_one_base_cgroup_name() {
         let root = temp_root("duplicate");
         let mut placement = AppPlacement::new(CgroupManager::with_root(root.clone()));
         let policy = Policy::new(&[
@@ -528,11 +509,97 @@ mod tests {
 
         let first = placement.dirs().get(&10).cloned().unwrap();
         let second = placement.dirs().get(&20).cloned().unwrap();
-        assert_ne!(first, second);
-        assert!(first.ends_with("_p10"), "{first}");
-        assert!(second.ends_with("_p20"), "{second}");
+        assert_eq!(first, second);
+        assert_eq!(first, rule_cgroup_name(&AppPattern::Name("curl".into())));
         assert!(root.join(&first).is_dir());
-        assert!(root.join(&second).is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_matcher_add_and_remove_keep_existing_cgroup() {
+        let root = temp_root("duplicate-lifetime");
+        let mut placement = AppPlacement::new(CgroupManager::with_root(root.clone()));
+        let initial = Policy::new(&[app_rule("curl", RuleAction::Vpn, 10)]).unwrap();
+        placement.sync(&initial).unwrap();
+        let name = placement.dirs().get(&10).cloned().unwrap();
+
+        // A marker file makes the leaf look busy; adding or removing duplicate
+        // rules must not migrate an existing process to another cgroup.
+        let marker = root.join(&name).join("marker");
+        fs::write(&marker, "busy").unwrap();
+
+        let duplicates = Policy::new(&[
+            app_rule("curl", RuleAction::Direct, 5),
+            app_rule("curl", RuleAction::Vpn, 10),
+            app_rule("curl", RuleAction::Vpn, 20),
+        ])
+        .unwrap();
+        placement.sync(&duplicates).unwrap();
+        for priority in [5, 10, 20] {
+            assert_eq!(placement.dirs().get(&priority), Some(&name));
+        }
+        assert!(root.join(&name).is_dir());
+        assert!(!placement.pending_cleanup().contains(&name));
+
+        let only_last = Policy::new(&[app_rule("curl", RuleAction::Vpn, 20)]).unwrap();
+        placement.sync(&only_last).unwrap();
+        assert_eq!(placement.dirs().get(&20), Some(&name));
+        assert!(root.join(&name).is_dir());
+        assert!(placement.pending_cleanup().is_empty());
+
+        fs::remove_file(&marker).unwrap();
+        let action = placement
+            .join(&only_last, 4242, "/usr/bin/curl", None)
+            .unwrap();
+        assert_eq!(action, Some(RuleAction::Vpn));
+        let procs = root.join(&name).join("cgroup.procs");
+        assert_eq!(fs::read_to_string(&procs).unwrap(), "4242\n");
+        fs::remove_file(&procs).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_referenced_by_committed_rule_survives_retry() {
+        let root = temp_root("pending-committed");
+        let mut placement = AppPlacement::new(CgroupManager::with_root(root.clone()));
+        let policy = Policy::new(&[app_rule("curl", RuleAction::Vpn, 10)]).unwrap();
+        placement.sync(&policy).unwrap();
+        let name = placement.dirs().get(&10).cloned().unwrap();
+
+        let marker = root.join(&name).join("marker");
+        fs::write(&marker, "busy").unwrap();
+        placement.sync(&Policy::default()).unwrap();
+        assert_eq!(placement.pending_cleanup(), vec![name.clone()]);
+
+        fs::remove_file(&marker).unwrap();
+        placement.sync(&policy).unwrap();
+        assert!(placement.retry_pending_cleanup().is_empty());
+        assert_eq!(placement.dirs().get(&10), Some(&name));
+        assert!(root.join(&name).is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_referenced_by_staged_rule_survives_retry() {
+        let root = temp_root("pending-staged");
+        let mut placement = AppPlacement::new(CgroupManager::with_root(root.clone()));
+        let policy = Policy::new(&[app_rule("curl", RuleAction::Vpn, 10)]).unwrap();
+        placement.sync(&policy).unwrap();
+        let name = placement.dirs().get(&10).cloned().unwrap();
+
+        let marker = root.join(&name).join("marker");
+        fs::write(&marker, "busy").unwrap();
+        placement.sync(&Policy::default()).unwrap();
+        assert_eq!(placement.pending_cleanup(), vec![name.clone()]);
+        fs::remove_file(&marker).unwrap();
+
+        let stage = placement.prepare_with(&policy, || Ok(())).unwrap();
+        assert_eq!(stage.dirs().get(&10), Some(&name));
+        assert!(placement.retry_pending_cleanup().is_empty());
+        assert!(root.join(&name).is_dir());
+
+        placement.rollback(stage);
+        assert!(!root.join(&name).exists());
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -62,7 +62,7 @@
 - 匹配 `/proc/<pid>/exe` 的文件名或绝对路径。
 - 支持 Flatpak：按 Flatpak 应用 ID 匹配；`splitun-launch flatpak run <app-id>` 会把应用 ID 与 `flatpak` 可执行文件一起交给 daemon，`/proc/<pid>/root/.flatpak-info` 用于扫描运行中的 Flatpak 应用。launcher 通过 `bwrap` 隐藏 systemd 用户会话，阻止 Flatpak 创建 `app-flatpak-*.scope` 把应用移出 SplitTun cgroup。
 - 实现：cgroup v2 + nftables `socket cgroupv2` 匹配，daemon 提供 launcher。
-- 生命周期解耦：daemon 级 AppPlacement 按规则 matcher 稳定命名（FNV-1a，重复 matcher 追加 priority）创建与清理 cgroup；连接前即可经 launcher 入组，断开连接与 daemon 退出不删除 cgroup，启动时按当前规则期望名清理未知空目录。
+- 生命周期解耦：daemon 级 AppPlacement 按规则 matcher 稳定命名（FNV-1a，重复 matcher 共享同一稳定基础名）创建与清理 cgroup；连接前即可经 launcher 入组，断开连接与 daemon 退出不删除 cgroup，启动时按当前规则期望名清理未知空目录。
 - 限制：未通过 launcher 启动且不可迁移的进程无法匹配；子进程继承。
 
 ### 5.4 规则模型
