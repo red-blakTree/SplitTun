@@ -7,8 +7,11 @@
 
 use std::collections::BTreeSet;
 use std::ffi::CString;
+use std::fs;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -44,6 +47,42 @@ const SPLITUN_ROUTE_PROTOCOL: RouteProtocol = RouteProtocol::Other(200);
 
 const NFT_TABLE: &str = "splitun";
 const CGROUP_LEVEL: u32 = 2;
+
+/// Kernel settings that can install IPv6 addresses or routes from unsolicited
+/// router advertisements on the TUN interface.
+const IPV6_AUTOCONFIGURATION_SYSCTLS: [&str; 4] = [
+    "accept_ra",
+    "accept_ra_defrtr",
+    "autoconf",
+    "accept_redirects",
+];
+
+/// Disable every IPv6 autoconfiguration source for the named interface.
+/// A missing directory means IPv6 is unavailable in this kernel or network
+/// namespace, so there is nothing to disable and an IPv4-only tunnel remains
+/// usable.
+fn disable_ipv6_autoconfiguration_in(dir: &Path) -> Result<(), String> {
+    match fs::metadata(dir) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "failed to inspect IPv6 sysctl directory {}: {error}",
+                dir.display()
+            ));
+        }
+    }
+    for key in IPV6_AUTOCONFIGURATION_SYSCTLS {
+        let path = dir.join(key);
+        fs::write(&path, "0").map_err(|error| {
+            format!(
+                "failed to disable IPv6 {key} via {}: {error}",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
 
 /// One compiled rule in the nftables output chain. The chain evaluates rules
 /// in priority order so app and domain rules share the documented precedence.
@@ -176,6 +215,10 @@ impl Net {
             return Err("server did not provide an IPv4 address".into());
         };
         let ifindex = interface_index()?;
+
+        // The interface is created by libopenconnect but is not up yet. Close
+        // RA/SLAAC/redirect routes before it becomes reachable.
+        disable_ipv6_autoconfiguration_in(&Path::new("/proc/sys/net/ipv6/conf").join(TUN_NAME))?;
 
         let mut link = LinkUnspec::new_with_index(ifindex).up();
         if let Some(mtu) = config.mtu {
@@ -817,7 +860,40 @@ fn is_split_policy_rule(rule: &RuleMessage) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
+
+    fn temp_sysctl_root(name: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "splitun-net-sysctl-test-{}-{name}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        path
+    }
+
+    #[test]
+    fn disable_ipv6_autoconfiguration_writes_zeroes_and_errors_when_missing() {
+        let root = temp_sysctl_root("ipv6-autoconf");
+        let missing = root.join("ipv6-disabled");
+        assert!(disable_ipv6_autoconfiguration_in(&missing).is_ok());
+
+        fs::create_dir_all(&root).unwrap();
+        assert!(disable_ipv6_autoconfiguration_in(&root).is_ok());
+        for key in IPV6_AUTOCONFIGURATION_SYSCTLS {
+            assert_eq!(fs::read_to_string(root.join(key)).unwrap(), "0", "{key}");
+        }
+
+        fs::remove_file(root.join("accept_ra")).unwrap();
+        fs::create_dir_all(root.join("accept_ra")).unwrap();
+        let error = disable_ipv6_autoconfiguration_in(&root).unwrap_err();
+        assert!(error.contains("accept_ra"), "{error}");
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn policy_rule_carries_mark_mask_and_table() {
