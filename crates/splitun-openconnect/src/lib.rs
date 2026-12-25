@@ -815,43 +815,97 @@ fn parse_ipv6_config(
     addr6: Option<String>,
     netmask6: Option<String>,
 ) -> Result<Option<Ipv6Config>, Error> {
-    let addr6 = addr6.filter(|value| !value.is_empty());
-    let netmask6 = netmask6.filter(|value| !value.is_empty());
-    let Some(netmask6) = netmask6 else {
-        if addr6.is_none() {
-            return Ok(None);
+    let addr6 = addr6
+        .filter(|value| !value.is_empty())
+        .map(|value| parse_ipv6_field(&value))
+        .transpose()?;
+    let netmask6 = netmask6
+        .filter(|value| !value.is_empty())
+        .map(|value| parse_ipv6_field(&value))
+        .transpose()?;
+
+    match (addr6, netmask6) {
+        (None, None) => Ok(None),
+        (Some((address, prefix)), None) => Ok(Some(Ipv6Config {
+            address,
+            prefix_len: prefix.unwrap_or(128),
+        })),
+        (None, Some((address, Some(prefix)))) => Ok(Some(Ipv6Config {
+            address,
+            prefix_len: prefix,
+        })),
+        (Some((address, _)), Some((netmask_address, Some(prefix)))) => {
+            if address != netmask_address {
+                return Err(Error::TunnelConfig(
+                    "server supplied conflicting IPv6 addresses".into(),
+                ));
+            }
+            Ok(Some(Ipv6Config {
+                address,
+                prefix_len: prefix,
+            }))
         }
-        return Err(Error::TunnelConfig(
-            "server supplied an incomplete IPv6 configuration".into(),
-        ));
-    };
-    let Some((address, prefix)) = netmask6.split_once('/') else {
-        return Err(Error::TunnelConfig(
-            "invalid IPv6 netmask from server".into(),
-        ));
+        (Some((address, prefix)), Some((other_address, None))) => {
+            // A bare netmask can be a real mask or libopenconnect's
+            // Address-IP6 quirk that puts the tunnel address in `netmask6`.
+            if address == other_address {
+                Ok(Some(Ipv6Config {
+                    address,
+                    prefix_len: prefix.unwrap_or(128),
+                }))
+            } else if let Some(prefix_len) = prefix_len_from_ipv6_netmask(other_address) {
+                Ok(Some(Ipv6Config {
+                    address,
+                    prefix_len,
+                }))
+            } else {
+                Err(Error::TunnelConfig(
+                    "server supplied conflicting IPv6 addresses".into(),
+                ))
+            }
+        }
+        (None, Some((address, None))) => {
+            if prefix_len_from_ipv6_netmask(address).is_some() {
+                return Err(Error::TunnelConfig(
+                    "server supplied an incomplete IPv6 configuration".into(),
+                ));
+            }
+            Ok(Some(Ipv6Config {
+                address,
+                prefix_len: 128,
+            }))
+        }
+    }
+}
+
+fn parse_ipv6_field(value: &str) -> Result<(Ipv6Addr, Option<u8>), Error> {
+    let (address, prefix) = match value.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix)),
+        None => (value, None),
     };
     let address = address
         .parse::<Ipv6Addr>()
         .map_err(|_| Error::TunnelConfig("invalid IPv6 address from server".into()))?;
-    let prefix_len = prefix
-        .parse::<u8>()
-        .ok()
-        .filter(|len| *len <= 128)
-        .ok_or_else(|| Error::TunnelConfig("invalid IPv6 prefix length from server".into()))?;
-    if let Some(addr6) = addr6 {
-        let matches = addr6
-            .parse::<Ipv6Addr>()
-            .is_ok_and(|parsed| parsed == address);
-        if !matches {
-            return Err(Error::TunnelConfig(
-                "server supplied conflicting IPv6 addresses".into(),
-            ));
-        }
+    let prefix = prefix
+        .map(|prefix| {
+            prefix
+                .parse::<u8>()
+                .ok()
+                .filter(|len| *len <= 128)
+                .ok_or_else(|| Error::TunnelConfig("invalid IPv6 prefix length from server".into()))
+        })
+        .transpose()?;
+    Ok((address, prefix))
+}
+
+fn prefix_len_from_ipv6_netmask(mask: Ipv6Addr) -> Option<u8> {
+    let bits = u128::from(mask);
+    let inverted = !bits;
+    if inverted & inverted.wrapping_add(1) == 0 {
+        Some(bits.count_ones() as u8)
+    } else {
+        None
     }
-    Ok(Some(Ipv6Config {
-        address,
-        prefix_len,
-    }))
 }
 
 fn prefix_len_from_netmask(mask: Ipv4Addr) -> Option<u8> {
@@ -1070,39 +1124,78 @@ mod tests {
         unsafe { std::mem::zeroed() }
     }
 
+    fn ipv6_config(address: &str, prefix_len: u8) -> Option<Ipv6Config> {
+        Some(Ipv6Config {
+            address: address.parse().unwrap(),
+            prefix_len,
+        })
+    }
+
     #[test]
     fn parse_ipv6_config_accepts_complete_matching_config() {
         assert_eq!(
             parse_ipv6_config(Some("2001:db8::5".into()), Some("2001:db8::5/64".into())).unwrap(),
-            Some(Ipv6Config {
-                address: "2001:db8::5".parse().unwrap(),
-                prefix_len: 64,
-            })
+            ipv6_config("2001:db8::5", 64)
         );
         assert_eq!(
             parse_ipv6_config(None, Some("2001:db8::5/64".into())).unwrap(),
-            Some(Ipv6Config {
-                address: "2001:db8::5".parse().unwrap(),
-                prefix_len: 64,
-            })
+            ipv6_config("2001:db8::5", 64)
         );
         assert_eq!(parse_ipv6_config(None, None).unwrap(), None);
         assert_eq!(
             parse_ipv6_config(Some(String::new()), Some(String::new())).unwrap(),
             None
         );
+
+        // libopenconnect can emit the address alone, a prefix on either side,
+        // or the Address-IP6 quirk with no separate addr6 value.
+        assert_eq!(
+            parse_ipv6_config(Some("2001:db8::5".into()), None).unwrap(),
+            ipv6_config("2001:db8::5", 128)
+        );
+        assert_eq!(
+            parse_ipv6_config(Some("2001:db8::5/64".into()), None).unwrap(),
+            ipv6_config("2001:db8::5", 64)
+        );
+        assert_eq!(
+            parse_ipv6_config(
+                Some("2001:db8::5".into()),
+                Some("ffff:ffff:ffff:ffff::".into())
+            )
+            .unwrap(),
+            ipv6_config("2001:db8::5", 64)
+        );
+        assert_eq!(
+            parse_ipv6_config(Some("2001:db8::5/64".into()), Some("2001:db8::5".into())).unwrap(),
+            ipv6_config("2001:db8::5", 64)
+        );
+        assert_eq!(
+            parse_ipv6_config(
+                Some("2001:db8::5".into()),
+                Some("2001:0db8:0000:0000:0000:0000:0000:0005".into())
+            )
+            .unwrap(),
+            ipv6_config("2001:db8::5", 128)
+        );
+        assert_eq!(
+            parse_ipv6_config(None, Some("2001:db8::5".into())).unwrap(),
+            ipv6_config("2001:db8::5", 128)
+        );
     }
 
     #[test]
     fn parse_ipv6_config_rejects_incomplete_or_invalid_config() {
         for (addr6, netmask6) in [
-            (Some("2001:db8::5"), None),
-            (Some("2001:db8::5"), Some("")),
+            // A bare netmask with no address cannot be distinguished from a
+            // bare tunnel address when it is a valid contiguous mask.
+            (None, Some("ffff:ffff:ffff:ffff::")),
             (Some("2001:db8::6"), Some("2001:db8::5/64")),
+            (Some("2001:db8::6"), Some("ffff:0:ffff::")),
             (Some("not-an-address"), Some("2001:db8::5/64")),
             (None, Some("2001:db8::5/129")),
-            (None, Some("2001:db8::5")),
             (None, Some("nope/64")),
+            (None, Some("/64")),
+            (Some("nope"), None),
         ] {
             let result = parse_ipv6_config(addr6.map(str::to_owned), netmask6.map(str::to_owned));
             assert!(
